@@ -1,0 +1,7 @@
+# Macro DMO — Etapa 1
+# Python 3.10+ (testado em 3.13). Captura e teclado usam a API do Windows via ctypes (sem pywin32).
+numpy>=1.24
+opencv-python>=4.8
+PyYAML>=6.0
+# apenas para rodar os testes automatizados:
+pytest>=7.0

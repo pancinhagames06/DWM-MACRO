@@ -1,0 +1,184 @@
+"""Envio de teclas ao jogo (inclui combinações como ALT+1).
+
+Todo backend registra o que está pressionado e oferece release_all(),
+chamado em pausa, erro, parada e parada de emergência — nenhuma tecla
+fica presa.
+"""
+from __future__ import annotations
+
+import threading
+from abc import ABC, abstractmethod
+
+from . import win32
+from .logging_setup import get_logger
+
+log = get_logger("input")
+
+
+class InputError(RuntimeError):
+    pass
+
+
+class InputBackend(ABC):
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._held: dict[str, tuple[list[str], str]] = {}
+        self.sent_events = 0
+        self.failed_events = 0
+
+    @property
+    def held_keys(self) -> set[str]:
+        with self._lock:
+            return set(self._held)
+
+    @abstractmethod
+    def _send(self, key: str, down: bool, alt_held: bool = False) -> bool: ...
+
+    def key_down(self, combo: str) -> None:
+        mods, key = win32.parse_combo(combo)
+        name = win32.normalize_combo(combo)
+        with self._lock:
+            ok = True
+            for m in mods:
+                ok = self._send(m, True) and ok
+            ok = self._send(key, True, alt_held="ALT" in mods) and ok
+            self._account(ok, name, True)
+            if ok:
+                self._held[name] = (mods, key)
+            else:
+                self._release_parts(mods, key)
+
+    def key_up(self, combo: str) -> None:
+        mods, key = win32.parse_combo(combo)
+        name = win32.normalize_combo(combo)
+        with self._lock:
+            ok = self._release_parts(mods, key)
+            self._account(ok, name, False)
+            self._held.pop(name, None)
+
+    def _release_parts(self, mods: list[str], key: str) -> bool:
+        ok = True
+        try:
+            ok = self._send(key, False, alt_held="ALT" in mods) and ok
+        except Exception as exc:
+            log.error("falha ao soltar %s: %s", key, exc)
+            ok = False
+        for m in reversed(mods):
+            try:
+                ok = self._send(m, False) and ok
+            except Exception as exc:
+                log.error("falha ao soltar %s: %s", m, exc)
+                ok = False
+        return ok
+
+    def tap(self, combo: str, sleep_fn, duration: float = 0.05) -> None:
+        self.key_down(combo)
+        try:
+            sleep_fn(duration)
+        finally:
+            self.key_up(combo)
+
+    def release_all(self) -> list[str]:
+        with self._lock:
+            held = sorted(self._held.items())
+            for _name, (mods, key) in held:
+                self._release_parts(mods, key)
+            self._held.clear()
+        names = [n for n, _ in held]
+        if names:
+            log.info("teclas liberadas: %s", ", ".join(names))
+        return names
+
+    def _account(self, ok: bool, key: str, down: bool) -> None:
+        if ok:
+            self.sent_events += 1
+            log.debug("tecla %s %s", key, "DOWN" if down else "UP")
+        else:
+            self.failed_events += 1
+            log.warning("envio de tecla falhou: %s %s", key, "DOWN" if down else "UP")
+
+
+class PostMessageInput(InputBackend):
+    """Teclas por mensagens direto para a janela do jogo (não precisa de foco
+    no Windows, mas o JOGO pode ignorá-las quando não está ativo).
+
+    fake_activation: antes de cada tecla, avisa a janela de que ela "foi
+        ativada" (sem trocar a janela em primeiro plano). Funciona em jogos que
+        guardam o estado ativo a partir dessas mensagens.
+    sync: usa SendMessage (síncrono) em vez de PostMessage.
+    Use o Diagnóstico de segundo plano da interface para saber qual funciona."""
+
+    def __init__(self, hwnd_getter, send_char: bool = True, fake_activation: bool = False, sync: bool = False):
+        super().__init__()
+        self._hwnd_getter = hwnd_getter
+        self.send_char = send_char
+        self.fake_activation = fake_activation
+        self.sync = sync
+
+    def _send(self, key: str, down: bool, alt_held: bool = False) -> bool:
+        hwnd = self._hwnd_getter()
+        if not hwnd:
+            raise InputError("janela do jogo não disponível para envio de teclas")
+        if down and self.fake_activation:
+            win32.fake_activate(hwnd, self.sync)
+        return win32.post_key(hwnd, win32.vk_code(key), down,
+                              send_char=self.send_char and win32.is_char_key(key), alt_held=alt_held,
+                              sync=self.sync)
+
+
+BACKENDS = {
+    "postmessage": "PostMessage simples",
+    "postmessage_ativacao": "PostMessage + ativação simulada",
+    "sendmessage_ativacao": "SendMessage + ativação simulada",
+    "sendinput": "SendInput (só com o jogo em primeiro plano)",
+}
+
+
+def make_backend(name: str, hwnd_getter, send_char: bool = True) -> InputBackend:
+    if name == "postmessage":
+        return PostMessageInput(hwnd_getter, send_char)
+    if name == "postmessage_ativacao":
+        return PostMessageInput(hwnd_getter, send_char, fake_activation=True)
+    if name == "sendmessage_ativacao":
+        return PostMessageInput(hwnd_getter, send_char, fake_activation=True, sync=True)
+    if name == "sendinput":
+        return SendInputBackend(hwnd_getter)
+    raise ValueError(f"método de envio desconhecido: {name}")
+
+
+class SendInputBackend(InputBackend):
+    """Teclado do sistema (SendInput). Só envia com o jogo em primeiro plano;
+    caso contrário NÃO envia e NÃO rouba o foco — o macro aguarda."""
+
+    def __init__(self, hwnd_getter):
+        super().__init__()
+        self._hwnd_getter = hwnd_getter
+        self.blocked_no_focus = 0
+
+    def game_has_focus(self) -> bool:
+        hwnd = self._hwnd_getter()
+        return bool(hwnd) and win32.foreground_window() == hwnd
+
+    def _send(self, key: str, down: bool, alt_held: bool = False) -> bool:
+        if down and not self.game_has_focus():
+            self.blocked_no_focus += 1
+            raise InputError("jogo não está em primeiro plano; tecla não enviada (backend sendinput)")
+        return win32.send_key(win32.vk_code(key), down)
+
+
+class RecordingInput(InputBackend):
+    """Backend de teste: registra eventos e repassa a um alvo opcional (simulador)."""
+
+    def __init__(self, sink=None, fail_keys: set[str] | None = None):
+        super().__init__()
+        self.sink = sink
+        self.events: list[tuple[str, bool]] = []
+        self.fail_keys = fail_keys or set()
+
+    def _send(self, key: str, down: bool, alt_held: bool = False) -> bool:
+        if key in self.fail_keys:
+            return False
+        self.events.append((key, down))
+        if self.sink is not None:
+            self.sink(key, down)
+        return True

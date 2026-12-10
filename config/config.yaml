@@ -1,0 +1,130 @@
+# Macro DMO — configuração gravada pela interface (python main.py).
+# Prefira editar pela interface. Regiões são relativas (0..1) ao tamanho da janela do jogo.
+config_version: 2
+window: {title_contains: Client Version 1.2.0(0), capture_method: printwindow, min_width: 640, min_height: 480, black_frame_threshold: 6.0}
+input: {backend: postmessage_ativacao, focus_policy: never, pause_when_unfocused: false, postmessage_send_char: true, key_press_duration_s: 0.05}
+keys: {target: TAB, attack: '1', forward: W, backward: S, left: A, right: D}
+hotkeys: {pause_resume: F11, stop: F12, emergency_stop: PAUSE}
+timing: {start_countdown_s: 3.0, loop_interval_s: 0.05, after_tab_s: 0.05, tab_interval_s: 0.05, attack_interval_s: 0.05,
+  combat_poll_s: 0.1, hp_check_interval_s: 0.05, combat_timeout_s: 45.0, search_frames_before_patrol: 4}
+targeting: {max_tab_attempts: 4, max_tab_attempts_after_step: 2, target_lost_confirm_frames: 3, require_visual_candidate: false,
+  max_unanswered_tabs: 24}
+combat:
+  mode: hitkill
+  hitkill: {poll_s: 0.05, hit_drop_pct: 4.0, confirm_readings: 2, fresh_min_hp_pct: 95.0, dying_check_s: 0.12, reattack_s: 0.6,
+    max_attacks_without_hit: 5, extra_tab_attempts: 3}
+target_panel:
+  roi: [0.43021, 0.04825, 0.51094, 0.06623]
+  colors: ['#ec4e3b', '#da3c2e', '#c53629', '#b13023', '#812218', '#8a261a', '#8c261b', '#91271c']
+  tolerance: 30
+  min_pixels_pct: 5.0
+  invalid_colors: []
+  invalid_tolerance: 25
+  min_confidence: 0.5
+target_profiles:
+  only_matching: true
+  profiles:
+  - name: DemiMeramon
+    active: false
+    roi: [0.50938, 0.01892, 0.54948, 0.08136]
+    colors: ['#f19819', '#eeae39', '#1508ab', '#bf3f23', '#cc8b25', '#feb932']
+    tolerance: 20
+    min_pixels_pct: 1.0
+  - name: Roachmon
+    active: true
+    roi: [0.50833, 0.01892, 0.55156, 0.07474]
+    colors: ['#806456', '#64524a']
+    tolerance: 20
+    min_pixels_pct: 1.0
+bars:
+  digimon_hp:
+    roi: [0.05208, 0.11542, 0.11979, 0.12583]
+    colors: ['#ec4e3b', '#da3c2e', '#c53629', '#b13023', '#812218', '#8a261a', '#8c261b', '#91271c']
+    tolerance: 30
+    min_pixels_pct: 5.0
+    min_confidence: 0.5
+  digimon_ds:
+    roi: [0.05208, 0.12961, 0.11979, 0.13907]
+    colors: ['#02fcfd', '#01dcfd', '#01b4ff', '#0192fe', '#005ee8', '#0069e7', '#0077e7', '#0185e9']
+    tolerance: 30
+    min_pixels_pct: 5.0
+    min_confidence: 0.5
+hp: {ema_alpha: 0.4, min_hp_pct: 25.0, safety_margin_pct: 5.0, drop_threshold_pct: 20.0, drop_window_s: 3.0, confirm_frames: 3,
+  on_drop: switch_target, on_low: pause}
+items:
+  enabled: true
+  confirm_readings: 2
+  global_cooldown_s: 0.8
+  verify_after_s: 2.5
+  min_gain_pct: 2.0
+  max_ineffective: 3
+  rules:
+  - {name: Recuperar HP, enabled: false, bar: hp, below_pct: 60.0, key: '8', cooldown_s: 5.0}
+  - {name: Recuperar DS, enabled: false, bar: ds, below_pct: 30.0, key: '9', cooldown_s: 5.0}
+monster_detection:
+  mode: barra
+  roi: [0.13073, 0.193, 0.92396, 0.8666]
+  exclude_rois:
+  - [0.0, 0.0, 0.22, 0.22]
+  colors: ['#9f5700', '#d77300', '#f8870a', '#ff9217', '#9a4300']
+  tolerance: 12
+  bar: {open_len_px: 21, min_w_px: 25, max_w_px: 90, min_h_px: 2, max_h_px: 10}
+  blob: {min_area_frac: 0.0008, max_area_frac: 0.05, min_aspect: 0.35, max_aspect: 2.8, min_solidity: 0.55, morph_kernel: 5}
+  min_confidence: 0.55
+  templates_dir: templates/monsters
+  template_threshold: 0.72
+  template_scales: [0.8, 0.9, 1.0, 1.1, 1.25]
+captcha:
+  enabled: true
+  search_roi: [0.15, 0.1, 0.85, 0.9]
+  check_interval_s: 0.6
+  confirm_detections: 2
+  disappear_confirm: 4
+  match_threshold: 0.79
+  min_signals: 1
+  position_tolerance_px: 14
+  scale_min: 0.75
+  scale_max: 1.3
+  scale_step: 0.05
+  templates_dir: templates/captcha
+  signals:
+  - name: texto_pergunta
+    file: templates/captcha/texto_pergunta.png
+    box: [45, 425, 309, 33]
+  - name: botao_confirm
+    file: templates/captcha/botao_confirm.png
+    box: [137, 463, 128, 26]
+  - name: remaining_count
+    file: templates/captcha/remaining_count.png
+    box: [238, 492, 120, 18]
+  char_area: [72, 243, 258, 64]
+  save_images: true
+  alert_sound: true
+  taskbar_alert: true
+  ocr: {enabled: true, charset: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789%$@#&*!?+-=', upscale: 3.5, beta: false}
+tracker: {max_match_dist_frac: 0.08, min_hits: 2, max_missed: 3}
+motion:
+  roi: [0.1, 0.15, 0.8, 0.7]
+  downscale: 0.35
+  min_response: 0.08
+navigation:
+  nest_radius: 6.0
+  cell_size: 1.0
+  step_duration_s: 0.4
+  min_step_duration_s: 0.15
+  pattern: spiral
+  revisit_after_s: 60.0
+  uncertainty_per_unit: 0.15
+  max_uncertainty: 2.5
+  boundary_margin: 0.5
+  px_per_unit: 160.0
+  blocked_ratio: 0.25
+  use_visual_motion: true
+  origin_match_threshold: 0.55
+  direction_vectors:
+    forward: [0, 1]
+    backward: [0, -1]
+    left: [-1, 0]
+    right: [1, 0]
+recovery: {max_capture_failures: 5, error_retry_s: 2.0, max_error_recoveries: 3}
+logging: {level: INFO, dir: logs, save_debug_frames: true, debug_frame_every_s: 5.0}

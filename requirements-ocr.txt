@@ -1,0 +1,5 @@
+# Etapa 2 — leitura assistida do CAPTCHA (opcional: sem isto a detecção e a pausa funcionam, só sem leitura sugerida)
+# O ddddocr depende do onnxruntime e a documentação dele lista suporte até o Python 3.12.
+# Se "pip install -r requirements-ocr.txt" falhar no seu Python (ex.: 3.14), crie o ambiente com Python 3.12:
+#   py -3.12 -m venv .venv312 && .\.venv312\Scripts\activate && pip install -r requirements.txt -r requirements-ocr.txt
+ddddocr>=1.5

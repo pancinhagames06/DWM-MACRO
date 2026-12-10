@@ -109,6 +109,19 @@ DEFAULTS: dict = {
             "max_attacks_without_hit": 5,  # depois disso, troca de alvo (fora de alcance/bloqueado)
             "extra_tab_attempts": 3,     # TABs extras para pular alvos que estão morrendo
         },
+        # Habilidades do Digimon (atalhos da barra), usadas em rotação respeitando a recarga
+        "skills": {
+            "enabled": False,
+            "only_skills": False,         # True: nunca usa o ataque básico; espera a próxima habilidade
+            "gap_s": 0.6,                 # intervalo mínimo entre duas habilidades (tempo do golpe)
+            "cooldown_margin_s": 0.3,     # folga somada à recarga informada
+            "near_radius_frac": 0.20,     # "perto do personagem": raio em fração da diagonal da tela
+            "list": [
+                {"name": f"Habilidade F{i}", "enabled": False, "key": f"F{i}", "cooldown_s": 5.0,
+                 "area": False, "min_monsters": 1, "min_ds_pct": 0.0}
+                for i in range(1, 5)
+            ],
+        },
     },
     # Barra de HP do alvo selecionado (painel no topo)
     "target_panel": {
@@ -200,6 +213,9 @@ DEFAULTS: dict = {
     "tracker": {"max_match_dist_frac": 0.08, "min_hits": 2, "max_missed": 3},
     "motion": {"roi": [0.10, 0.15, 0.80, 0.70], "downscale": 0.35, "min_response": 0.08},
     "navigation": {
+        "enabled": True,                 # False: nunca anda; espera o respawn no lugar
+        "patrol_after_idle_s": 0.0,      # só patrulha depois de N s sem monstros (espera o respawn antes)
+        "respawn_probe_s": 1.5,          # sem patrulhar: um TAB de verificação a cada N s
         "nest_radius": 6.0,
         "cell_size": 1.0,
         "step_duration_s": 0.40,
@@ -314,6 +330,12 @@ def validate(cfg: Section) -> None:
         raise ConfigError("captcha.char_area deve ser [x, y, w, h]")
     if int(cc.min_signals) < 1:
         raise ConfigError("captcha.min_signals deve ser >= 1")
+    for sk in cfg.combat.get("skills", {}).get("list", []) or []:
+        _check_key(f"habilidade '{sk.get('name')}'", sk.get("key"))
+        if float(sk.get("cooldown_s", 0)) < 0:
+            raise ConfigError(f"habilidade '{sk.get('name')}': recarga não pode ser negativa")
+        if int(sk.get("min_monsters", 1)) < 1:
+            raise ConfigError(f"habilidade '{sk.get('name')}': mínimo de monstros deve ser >= 1")
     if cfg.combat.mode not in ("normal", "hitkill"):
         raise ConfigError("combat.mode deve ser 'normal' ou 'hitkill'")
     if cfg.monster_detection.mode not in ("barra", "mancha"):
@@ -326,7 +348,9 @@ def validate(cfg: Section) -> None:
         if isinstance(v, (int, float)) and v < 0:
             raise ConfigError(f"timing.{k} não pode ser negativo")
     hk = [str(v).upper() for v in cfg.hotkeys.values()]
-    used = {str(v).upper() for v in cfg["keys"].values()} | {str(r.key).upper() for r in cfg["items"].rules if r.enabled}
+    used = ({str(v).upper() for v in cfg["keys"].values()}
+            | {str(r.key).upper() for r in cfg["items"].rules if r.enabled}
+            | {str(k.get("key")).upper() for k in cfg.combat.get("skills", {}).get("list", []) or [] if k.get("enabled")})
     clash = used.intersection(hk)
     if clash:
         raise ConfigError(f"atalho do macro igual a uma tecla do jogo: {', '.join(sorted(clash))}")

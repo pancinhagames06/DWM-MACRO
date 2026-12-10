@@ -244,3 +244,35 @@ def test_input_failure_releases_and_recovers(cfg):
     assert inp.failed_events >= 1
     assert bot.state == State.STOPPED and bot.stats["patrol_steps"] >= 1
     assert game.held == set()
+
+
+def _walks(game):
+    return [e for e in game.log_keys if e[1] in ("W", "A", "S", "D") and e[2]]
+
+
+def test_patrol_disabled_waits_for_respawn_in_place(cfg):
+    """Área limpa por habilidade: sem patrulha, o personagem não anda e volta a matar quando reaparecem."""
+    cfg.navigation.enabled = False
+    clock, game, inp, bot = make_env(cfg, monsters_at=[(0.8, 0.4), (-0.7, 0.5), (0.3, -0.8)], npc_pos=None,
+                                     respawn_s=12.0, monster_spawn_radius=1.2)  # reaparecem ali perto
+    bot.run(max_time=60)
+    assert _walks(game) == []
+    assert game.kills >= 6  # matou, esperou o respawn e matou de novo
+    assert bot.stats["respawn_waits"] >= 1 and bot.stats["patrol_steps"] == 0
+    assert bot.stats["respawn_probes"] >= 2  # continua testando com TAB enquanto espera
+    probes = [t for t, k, d in game.log_keys if k == "TAB" and d]
+    assert len(probes) <= 60 / cfg.navigation.respawn_probe_s * 3  # sem spam de TAB
+
+
+def test_patrol_waits_idle_time_before_walking(cfg):
+    cfg.navigation.patrol_after_idle_s = 10.0
+    clock, game, inp, bot = make_env(cfg, n_monsters=0, npc_pos=None)
+    bot.run(max_time=30)
+    walks = _walks(game)
+    assert walks and min(t for t, _k, _d in walks) >= 10.0  # só andou depois de 10 s sem monstros
+
+
+def test_patrol_enabled_default_still_patrols(cfg):
+    clock, game, inp, bot = make_env(cfg, n_monsters=0, npc_pos=None)
+    bot.run(max_time=20)
+    assert bot.stats["patrol_steps"] >= 5

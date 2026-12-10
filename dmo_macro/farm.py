@@ -23,6 +23,7 @@ from .captcha.detector import CaptchaDetector, CaptchaMatch, crop_box
 from .captcha.ocr import OcrEngine, OcrResult
 from .input_backend import InputBackend, InputError
 from .items import ItemManager
+from .skills import SkillManager
 from .logging_setup import get_logger
 from .navigation import PatrolPlanner, PositionEstimator
 from .vision.debug import annotate
@@ -142,6 +143,9 @@ class FarmBot:
         self.focus_fn = focus_fn
         self.waiting_focus = False
         self.unanswered_tabs = 0
+        self.waiting_respawn = False
+        self.last_activity_t = 0.0
+        self.last_probe_t = -1e9
         self.keys = {k: str(v).upper() for k, v in cfg["keys"].items()}
 
         self.detector = MonsterDetector(cfg.monster_detection)
@@ -178,7 +182,8 @@ class FarmBot:
                       "combats_ended": 0, "target_switches_hp": 0, "patrol_steps": 0, "blocked_steps": 0,
                       "capture_failures": 0, "transitions": 0, "attack_without_target_blocked": 0,
                       "boundary_returns": 0, "items_used": 0, "focus_waits": 0,
-                      "hitkill_switches": 0, "dying_skipped": 0, "no_hit_switches": 0}
+                      "hitkill_switches": 0, "dying_skipped": 0, "no_hit_switches": 0,
+                      "respawn_waits": 0, "respawn_probes": 0}
         self.hk_peak = 100.0
         self.hk_last = 100.0
         self.hk_streak = 0
@@ -193,6 +198,8 @@ class FarmBot:
         self._captcha_streak = 0
         self._captcha_gone = 0
         self.stats["captchas"] = 0
+        self.stats["skills_used"] = 0
+        self.skills = SkillManager(cfg.combat.get("skills"), self.keys["attack"])
         self.max_distance_seen = 0.0
         self._handlers = {
             State.INITIALIZING: self._st_initializing,
@@ -206,7 +213,28 @@ class FarmBot:
         }
 
     # ================================================================ infra
+    def _patrol_allowed(self) -> tuple[bool, str]:
+        nav = self.cfg.navigation
+        if not nav.get("enabled", True):
+            return False, "patrulha desligada"
+        wait = float(nav.get("patrol_after_idle_s", 0.0))
+        idle = self.clock.now() - self.last_activity_t
+        if idle < wait:
+            return False, f"esperando respawn ({idle:.0f}/{wait:.0f}s sem monstros)"
+        return True, ""
+
     def transition(self, new: State, reason: str, quiet: bool = False) -> None:
+        if new == State.PATROLLING:
+            ok, why = self._patrol_allowed()
+            if not ok:
+                new = State.SEARCHING_TARGET
+                reason = f"{reason} — {why}: aguardando no lugar"
+                if not self.waiting_respawn:
+                    self.waiting_respawn = True
+                    self.stats["respawn_waits"] += 1
+                    log.info("sem monstros — %s; o personagem fica parado e faz um TAB a cada %.1fs",
+                             why, float(self.cfg.navigation.get("respawn_probe_s", 1.5)))
+                quiet = True
         old = self.state
         if new in (State.PAUSED, State.ERROR, State.STOPPED):
             self.inp.release_all()
@@ -513,6 +541,7 @@ class FarmBot:
         if w < c.get("min_width", 640) or h < c.get("min_height", 480):
             raise FatalCaptureError(f"resolução da captura {w}x{h} abaixo do mínimo configurado")
         self.origin_frame = frame.copy()
+        self.last_activity_t = self.clock.now()
         self.estimator.reset_origin()
         self.motion.reset()
         self.tracker.reset()
@@ -527,6 +556,7 @@ class FarmBot:
         self.hp.read(frame, self.clock.now())
         tracks = self.observe(frame)
         if tracks:
+            self.last_activity_t = self.clock.now()
             best = max(tracks, key=lambda t: t.confidence)
             self.no_candidate_frames = 0
             self.select_attempts = self.cfg.targeting.max_tab_attempts
@@ -537,9 +567,24 @@ class FarmBot:
         self.no_candidate_frames += 1
         if self.no_candidate_frames >= self.cfg.timing.search_frames_before_patrol:
             self.no_candidate_frames = 0
-            self.transition(State.PATROLLING,
-                            f"nenhum candidato em {self.cfg.timing.search_frames_before_patrol} capturas")
-            return
+            if self._patrol_allowed()[0]:
+                self.transition(State.PATROLLING,
+                                f"nenhum candidato em {self.cfg.timing.search_frames_before_patrol} capturas")
+                return
+            # sem patrulha: fica no lugar e testa com um TAB de vez em quando (monstro fora da tela/da detecção)
+            now = self.clock.now()
+            if not self.waiting_respawn:
+                self.waiting_respawn = True
+                self.stats["respawn_waits"] += 1
+                log.info("sem monstros — %s; o personagem fica parado e faz um TAB a cada %.1fs",
+                         self._patrol_allowed()[1], float(self.cfg.navigation.get("respawn_probe_s", 1.5)))
+            if now - self.last_probe_t >= float(self.cfg.navigation.get("respawn_probe_s", 1.5)):
+                self.last_probe_t = now
+                self.stats["respawn_probes"] += 1
+                self.select_attempts = max(1, int(self.cfg.targeting.max_tab_attempts_after_step))
+                self.select_fail_state = State.SEARCHING_TARGET
+                self.transition(State.SELECTING_TARGET, "aguardando respawn: TAB de verificação", quiet=True)
+                return
         self.wait(self.cfg.timing.loop_interval_s)
 
     def _st_selecting(self) -> None:
@@ -588,6 +633,10 @@ class FarmBot:
                 ts = ts2  # ferido mas não morrendo: ataca normalmente
             if ts.valid:
                 self.avoid_target_hp = None
+                self.last_activity_t = self.clock.now()
+                if self.waiting_respawn:
+                    self.waiting_respawn = False
+                    log.info("monstro de volta — fim da espera pelo respawn")
                 self.stats["tab_valid"] += 1
                 self.hk_peak = self.hk_last = ts.hp_fraction * 100
                 self.hk_streak = 0
@@ -617,11 +666,10 @@ class FarmBot:
             self.transition(State.SELECTING_TARGET, "ataque bloqueado: não há alvo validado")
             return
         now = self.clock.now()
-        if now - self.last_attack_t >= t.attack_interval_s:
-            self.inp.tap(self.keys["attack"], self.wait, self.cfg.input.get("key_press_duration_s", 0.05))
+        basic_due = now - self.last_attack_t >= t.attack_interval_s
+        skill_ready = self.skills.enabled and self.skills.next_ready_in(now) <= 0
+        if (basic_due or skill_ready) and self._attack_press(allow_basic=basic_due):
             self.last_attack_t = self.clock.now()
-            self.stats["attacks"] += 1
-            log.debug("ataque enviado (%s)", self.keys["attack"])
 
         self.wait(t.combat_poll_s)
         frame = self.grab()
@@ -658,6 +706,36 @@ class FarmBot:
         if now - self.last_hp_check_t >= t.hp_check_interval_s:
             self.transition(State.CHECKING_HP, "verificação periódica de HP", quiet=True)
 
+    def _near_monsters(self, frame: np.ndarray) -> int:
+        """Monstros (barrinhas de nome) perto do personagem, que fica no centro da tela."""
+        h, w = frame.shape[:2]
+        r = float(self.cfg.combat.skills.get("near_radius_frac", 0.2)) * float(np.hypot(w, h))
+        cx, cy = w / 2.0, h / 2.0
+        return sum(1 for d in self.detector.detect(frame) if np.hypot(d.center[0] - cx, d.center[1] - cy) <= r)
+
+    def _attack_press(self, allow_basic: bool = True) -> bool:
+        """Aperta a próxima habilidade pronta (ou o ataque básico). Retorna se apertou algo."""
+        now = self.clock.now()
+        ds = near = None
+        if self.skills.enabled and self.last_frame is not None:
+            if self.skills.needs_ds():
+                r = self.items.readers["ds"].read(self.last_frame)
+                ds = r.pct if r.ok else None
+            if self.skills.needs_count():
+                near = self._near_monsters(self.last_frame)
+        choice = self.skills.choose(now, ds, near, allow_basic=allow_basic)
+        if choice is None:
+            return False
+        self.inp.tap(choice.key, self.wait, self.cfg.input.get("key_press_duration_s", 0.05))
+        self.skills.used(choice, self.clock.now())
+        if choice.is_skill:
+            self.stats["skills_used"] += 1
+            log.info("habilidade '%s' (%s) — %s", choice.name, choice.key, choice.reason)
+        else:
+            self.stats["attacks"] += 1
+            log.debug("ataque básico (%s)", choice.key)
+        return True
+
     def _kill(self, now: float) -> None:
         self.kill_times.append(now)
 
@@ -667,16 +745,17 @@ class FarmBot:
         t = self.cfg.timing
         hk = self.cfg.combat.hitkill
         now = self.clock.now()
-        if self.hk_streak == 0 and now - self.last_attack_t >= float(hk.get("reattack_s", 0.6)):
+        basic_due = now - self.last_attack_t >= float(hk.get("reattack_s", 0.6))
+        skill_ready = self.skills.enabled and self.skills.next_ready_in(now) <= 0
+        if self.hk_streak == 0 and (basic_due or skill_ready):
             if self.hk_attacks >= int(hk.get("max_attacks_without_hit", 5)):
                 self.stats["no_hit_switches"] += 1
                 self._next_target(f"{self.hk_attacks} ataques sem acerto visível — alvo fora de alcance/bloqueado",
                                   State.PATROLLING)
                 return
-            self.inp.tap(self.keys["attack"], self.wait, self.cfg.input.get("key_press_duration_s", 0.05))
-            self.last_attack_t = self.clock.now()
-            self.stats["attacks"] += 1
-            self.hk_attacks += 1
+            if self._attack_press(allow_basic=basic_due):
+                self.last_attack_t = self.clock.now()
+                self.hk_attacks += 1
         self.wait(float(hk.get("poll_s", 0.05)))
         frame = self.grab()
         now = self.clock.now()

@@ -46,8 +46,11 @@ def bvar(binder, key):
 
 def test_builds_all_tabs_and_saves(gui):
     app, root, calls, pickers, path = gui
-    assert app.nb.opts["tabs"] == ["Janela e entrada", "Teclas", "HP / DS e itens", "Combate", "CAPTCHA", "Alvo", "Monstros",
-                                   "Patrulha", "Temporização e segurança"]
+    assert app.nb.opts["tabs"] == ["Janela e teclas", "HP / DS e itens", "Farm", "CAPTCHA",
+                                   "Temporização e segurança"]
+    assert app.groups["Janela e teclas"].opts["tabs"] == ["Janela e entrada", "Teclas"]
+    assert app.groups["Farm"].opts["tabs"] == ["Combate", "Habilidades", "Alvo", "Perfis de monstro", "Monstros",
+                                              "Patrulha"]
     assert app.save() and path.exists()
     assert load_config(path).bars.digimon_hp.roi == app.cfg.bars.digimon_hp.roi
 
@@ -391,3 +394,38 @@ def test_saved_small_captcha_image_is_detected_in_gui(gui):
     app.captcha_tab.use_image()
     app.captcha_tab.test()
     assert app.captcha_tab.test_lbl.opts["text"].startswith("CAPTCHA DETECTADO"), app.captcha_tab.test_lbl.opts["text"]
+
+
+def test_skills_tab_crud(gui):
+    app, root, calls, pickers, path = gui
+    assert "Habilidades" in app.groups["Farm"].opts["tabs"]
+    tv = app.skills_tv
+    assert len(tv.get_children()) == 4
+    tv.selection_set("2")
+    sb = app.skill_binder
+    bvar(sb, "name").set("Flower Vine")
+    bvar(sb, "enabled").set(True)
+    bvar(sb, "area").set(True)
+    bvar(sb, "min_monsters").set("3.0")
+    bvar(sb, "cooldown_s").set("8")
+    s = app.cfg.combat.skills.list[2]
+    assert s["name"] == "Flower Vine" and s["area"] and s["min_monsters"] == 3 and s["cooldown_s"] == 8.0
+    assert tv.rows["2"][1] == "Flower Vine" and "≥3" in tv.rows["2"][4]
+    app.move_skill(-1)
+    app.move_skill(-1)
+    assert app.cfg.combat.skills.list[0]["name"] == "Flower Vine" and tv.selection() == ("0",)
+    app.add_skill()
+    assert len(app.cfg.combat.skills.list) == 5
+    app.del_skill()
+    assert len(app.cfg.combat.skills.list) == 4
+    assert app.save()
+    assert load_config(path).combat.skills.list[0]["name"] == "Flower Vine"
+
+
+def test_patrol_toggle(gui):
+    app, root, calls, pickers, path = gui
+    assert app.cfg.navigation.enabled is True
+    app.patrol_var.set(False)
+    bvar(app.binder, "patrol_after_idle_s").set("15")
+    assert app.cfg.navigation.enabled is False and app.cfg.navigation.patrol_after_idle_s == 15.0
+    assert app.save() and load_config(path).navigation.enabled is False

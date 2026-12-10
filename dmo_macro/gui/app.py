@@ -62,16 +62,21 @@ class App:
         self.bottom = ttk.Frame(root)
         self.bottom.pack(side="bottom", fill="x")
         self._controls()
+        self.groups = {}
         self.nb = ttk.Notebook(root)
         self.nb.pack(side="top", fill="both", expand=True, padx=6, pady=(6, 2))
-        self._tab_window()
-        self._tab_keys()
+        # Abas agrupadas: cada grupo tem suas sub-abas (como "HP / DS e itens")
+        game = self.group("Janela e teclas")
+        self._tab_window(game)
+        self._tab_keys(game)
         self._tab_hp_items()
-        self._tab_combat()
+        farm = self.group("Farm")
+        self._tab_combat(farm)
+        self._tab_skills(farm)
+        self._tab_target(farm)
+        self._tab_monsters(farm)
+        self._tab_patrol(farm)
         self._tab_captcha()
-        self._tab_target()
-        self._tab_monsters()
-        self._tab_patrol()
         self._tab_timing()
         for n in notes:
             self.log(f"Aviso: {n}")
@@ -190,14 +195,22 @@ class App:
             self._ocr_key = key
         return self._ocr
 
+    def group(self, title):
+        """Aba principal que contém sub-abas."""
+        f = self.frame_tab(self.nb, title, scroll=False)
+        sub = ttk.Notebook(f)
+        sub.pack(fill="both", expand=True, padx=4, pady=4)
+        self.groups[title] = sub
+        return sub
+
     def _tab_captcha(self):
         t = self.frame_tab(self.nb, "CAPTCHA")
         self.captcha_tab = CaptchaTab(self, t)
         self.captcha_alert = None
 
     # ================================================================ abas
-    def _tab_window(self):
-        t = self.frame_tab(self.nb, "Janela e entrada")
+    def _tab_window(self, parent):
+        t = self.frame_tab(parent, "Janela e entrada")
         b = self.lf(t, "Janela do jogo")
         row_label(b, "Título contém:", 0)
         self.title_var = self.binder.var(self.sec("window"), "title_contains", str)
@@ -238,8 +251,8 @@ class App:
                   style="Muted.TLabel", wraplength=760).grid(row=5, column=0, columnspan=3, sticky="w", padx=8)
         self._diag_result = None
 
-    def _tab_keys(self):
-        t = self.frame_tab(self.nb, "Teclas")
+    def _tab_keys(self, parent):
+        t = self.frame_tab(parent, "Teclas")
         g = self.lf(t, "Teclas do jogo")
         names = [("target", "Selecionar/trocar alvo"), ("attack", "Atacar")]
         for i, (k, lab) in enumerate(names):
@@ -390,8 +403,8 @@ class App:
         self.refresh_rules(select=None)
         self.mark_dirty()
 
-    def _tab_combat(self):
-        t = self.frame_tab(self.nb, "Combate")
+    def _tab_combat(self, parent):
+        t = self.frame_tab(parent, "Combate")
         m = self.lf(t, "Modo de combate")
         self.combat_mode_var = self.choice(m, 0, "Modo:", self.sec("combat"), "mode",
                     [("normal", "Normal — espera a barra do alvo sumir"),
@@ -420,11 +433,125 @@ class App:
         self.kpm_lbl = ttk.Label(t, text="", style="Ok.TLabel")
         self.kpm_lbl.pack(anchor="w", padx=12)
 
-    def _tab_target(self):
-        t = self.frame_tab(self.nb, "Alvo", scroll=False)
-        sub = ttk.Notebook(t)
-        sub.pack(fill="both", expand=True, padx=4, pady=4)
-        f = self.frame_tab(sub, "Painel do alvo")
+    # ------------------------------------------------------------ habilidades
+    SKILL_COLS = ("ativa", "nome", "atalho", "recarga", "area", "ds")
+
+    def _tab_skills(self, parent):
+        t = self.frame_tab(parent, "Habilidades")
+        sk = self.sec("combat", "skills")
+        top = self.lf(t, "Uso de habilidades do Digimon")
+        self.check(top, 0, "Usar habilidades no combate (respeitando a recarga de cada uma)", sk, "enabled")
+        self.check(top, 1, "Farm SÓ com habilidades (nunca usa o ataque básico; espera a próxima ficar pronta)",
+                   sk, "only_skills")
+        self.num(top, 2, "Intervalo mínimo entre habilidades (s):", sk, "gap_s", 0.0, 10, 0.1)
+        self.num(top, 3, "Folga somada à recarga (s):", sk, "cooldown_margin_s", 0.0, 10, 0.1)
+        self.num(top, 4, "\"Perto do personagem\" (fração da tela):", sk, "near_radius_frac", 0.05, 1.0, 0.05)
+        ttk.Label(top, text="A primeira habilidade pronta da lista é usada (ordem = prioridade). Habilidades só são "
+                            "usadas com um monstro validado no painel do alvo. Para repor o DS gasto, ative uma "
+                            "regra de DS em HP / DS e itens → Itens.", style="Muted.TLabel", wraplength=780,
+                  justify="left").grid(row=5, column=0, columnspan=3, sticky="w", padx=8, pady=4)
+
+        lst = self.lf(t, "Habilidades (de cima para baixo = prioridade)")
+        self.skills_tv = ttk.Treeview(lst, columns=self.SKILL_COLS, show="headings", height=6, selectmode="browse")
+        for c, w, lab in zip(self.SKILL_COLS, (50, 190, 70, 80, 130, 80),
+                             ("Ativa", "Nome", "Atalho", "Recarga", "Em área", "DS mín.")):
+            self.skills_tv.heading(c, text=lab)
+            self.skills_tv.column(c, width=w, anchor="w")
+        self.skills_tv.grid(row=0, column=0, columnspan=5, sticky="we", padx=8, pady=4)
+        self.skills_tv.bind("<<TreeviewSelect>>", lambda e: self.skill_binder.reload())
+        for i, (txt, cmd) in enumerate((("Nova", self.add_skill), ("Excluir", self.del_skill),
+                                        ("▲ Subir", lambda: self.move_skill(-1)),
+                                        ("▼ Descer", lambda: self.move_skill(1)))):
+            ttk.Button(lst, text=txt, command=cmd).grid(row=1, column=i, padx=(8 if i == 0 else 2, 2), pady=2,
+                                                        sticky="w")
+
+        form = self.lf(t, "Habilidade selecionada")
+        self.skill_binder = Binder()
+        self.skill_binder.on_change = self._skill_changed
+        sel = self._selected_skill
+        ttk.Checkbutton(form, text="Ativa", variable=self.skill_binder.var(sel, "enabled", bool, False)).grid(
+            row=0, column=0, sticky="w", padx=8)
+        row_label(form, "Nome:", 1)
+        ttk.Entry(form, textvariable=self.skill_binder.var(sel, "name", str, "")).grid(row=1, column=1,
+                                                                                      sticky="we", padx=4, pady=3)
+        row_label(form, "Atalho:", 2)
+        combo(form, self.skill_binder.var(sel, "key", str, "F1"), win32.GAME_SHORTCUTS, 2, readonly=False)
+        row_label(form, "Recarga (s):", 3)
+        spin(form, self.skill_binder.var(sel, "cooldown_s", float, 5.0), 0, 600, 0.5, 3)
+        ttk.Checkbutton(form, text="Em área (só usar com vários monstros perto)",
+                        variable=self.skill_binder.var(sel, "area", bool, False)).grid(row=4, column=0, columnspan=2,
+                                                                                       sticky="w", padx=8)
+        row_label(form, "Mínimo de monstros perto:", 5)
+        spin(form, self.skill_binder.var(sel, "min_monsters", int, 1), 1, 50, 1, 5, fmt="%.0f")
+        row_label(form, "DS mínimo para usar (%):", 6)
+        spin(form, self.skill_binder.var(sel, "min_ds_pct", float, 0.0), 0, 100, 1, 6)
+        self.skills_status = ttk.Label(t, text="", style="Muted.TLabel", wraplength=800)
+        self.skills_status.pack(anchor="w", padx=10)
+        self.refresh_skills()
+
+    def _skill_list(self):
+        return self.cfg.combat.skills.setdefault("list", [])
+
+    def _selected_skill(self):
+        sel = self.skills_tv.selection() if hasattr(self, "skills_tv") else ()
+        if not sel:
+            return None
+        i = int(sel[0])
+        lst = self._skill_list()
+        return lst[i] if 0 <= i < len(lst) else None
+
+    def _skill_row(self, s):
+        return ("✔" if s.get("enabled") else "—", s.get("name", ""), s.get("key", ""),
+                f"{float(s.get('cooldown_s', 0)):g} s",
+                f"sim, ≥{int(s.get('min_monsters', 1))} monstros" if s.get("area") else "não",
+                f"{float(s.get('min_ds_pct', 0)):g}%")
+
+    def refresh_skills(self, select: int | None = None):
+        tv = self.skills_tv
+        keep = select if select is not None else (int(tv.selection()[0]) if tv.selection() else None)
+        tv.delete(*tv.get_children())
+        for i, s in enumerate(self._skill_list()):
+            tv.insert("", "end", iid=str(i), values=self._skill_row(s))
+        if keep is not None and 0 <= keep < len(self._skill_list()):
+            tv.selection_set(str(keep))
+        self.skill_binder.reload()
+
+    def _skill_changed(self):
+        self.mark_dirty()
+        sel = self.skills_tv.selection()
+        s = self._selected_skill()
+        if sel and s is not None:
+            self.skills_tv.item(sel[0], values=self._skill_row(s))
+
+    def add_skill(self):
+        lst = self._skill_list()
+        lst.append({"name": f"Habilidade {len(lst) + 1}", "enabled": False, "key": "F1", "cooldown_s": 5.0,
+                    "area": False, "min_monsters": 1, "min_ds_pct": 0.0})
+        self.refresh_skills(select=len(lst) - 1)
+        self.mark_dirty()
+
+    def del_skill(self):
+        sel = self.skills_tv.selection()
+        if not sel:
+            return
+        self._skill_list().pop(int(sel[0]))
+        self.refresh_skills(select=None)
+        self.mark_dirty()
+
+    def move_skill(self, delta: int):
+        sel = self.skills_tv.selection()
+        if not sel:
+            return
+        i, lst = int(sel[0]), self._skill_list()
+        j = i + delta
+        if 0 <= j < len(lst):
+            lst[i], lst[j] = lst[j], lst[i]
+            self.refresh_skills(select=j)
+            self.mark_dirty()
+
+    def _tab_target(self, parent):
+        sub = parent
+        f = self.frame_tab(sub, "Alvo")
         self.target_editor = ColorRegionEditor(
             f, self, "Barra de HP do alvo selecionado (topo da tela, aparece após o TAB)",
             self.sec("target_panel"), lambda fr, s: analyze_target(fr, self.cfg), "Mín. de pixels com a cor (%):")
@@ -531,8 +658,8 @@ class App:
         self.refresh_profiles()
         self.mark_dirty()
 
-    def _tab_monsters(self):
-        t = self.frame_tab(self.nb, "Monstros")
+    def _tab_monsters(self, parent):
+        t = self.frame_tab(parent, "Monstros")
         md = self.sec("monster_detection")
         top = self.lf(t, "Como reconhecer monstros na tela")
         self.choice(top, 0, "Modo:", md, "mode",
@@ -583,9 +710,20 @@ class App:
         self._update_exc_label()
         self.mark_dirty()
 
-    def _tab_patrol(self):
-        t = self.frame_tab(self.nb, "Patrulha")
+    def _tab_patrol(self, parent):
+        t = self.frame_tab(parent, "Patrulha")
         nv = self.sec("navigation")
+        on = self.lf(t, "Quando não houver monstros por perto")
+        self.patrol_var = self.binder.var(nv, "enabled", bool)
+        ttk.Checkbutton(on, text="Patrulhar o ninho (andar com W/A/S/D procurando monstros)",
+                        variable=self.patrol_var).grid(row=0, column=0, columnspan=3, sticky="w", padx=8, pady=3)
+        self.num(on, 1, "Só patrulhar depois de (s) sem monstros:", nv, "patrol_after_idle_s", 0, 600, 1)
+        self.num(on, 2, "Parado: TAB de verificação a cada (s):", nv, "respawn_probe_s", 0.3, 30, 0.1)
+        ttk.Label(on, text="Desligada (ou durante a espera), o personagem fica no lugar aguardando o respawn — "
+                           "ideal quando as habilidades em área limpam o ninho e os monstros voltam ali mesmo. "
+                           "Com espera > 0, ele só sai andando se ninguém reaparecer nesse tempo.",
+                  style="Muted.TLabel", wraplength=780, justify="left").grid(row=3, column=0, columnspan=3,
+                                                                             sticky="w", padx=8, pady=4)
         a = self.lf(t, "Ninho e passos")
         self.num(a, 0, "Raio do ninho (unidades ≈ s andando):", nv, "nest_radius", 0.5, 60, 0.5)
         self.num(a, 1, "Duração de um passo (s):", nv, "step_duration_s", 0.05, 3, 0.05)
@@ -776,7 +914,12 @@ class App:
                 now = self.runner.bot.clock.now()
                 recent = [x for x in kt if now - x <= 60]
                 self.kpm_lbl.configure(text=f"Nesta execução: {len(kt)} abates · {len(recent)} no último minuto · "
-                                            f"trocas hitkill {self.runner.bot.stats['hitkill_switches']}")
+                                            f"trocas hitkill {self.runner.bot.stats['hitkill_switches']} · "
+                                            f"habilidades {self.runner.bot.stats['skills_used']}")
+        if self.runner.bot is not None and hasattr(self, "skills_status"):
+            used = self.runner.bot.skills.summary()
+            if used:
+                self.skills_status.configure(text="Nesta execução: " + ", ".join(f"{k}: {v}x" for k, v in used.items()))
         if self.runner.bot is not None and hasattr(self, "items_status"):
             self.items_status.configure(text="Itens nesta execução: " + ", ".join(
                 f"{k}: {v['usos']} uso(s){' (desativada)' if v['desativada'] else ''}"

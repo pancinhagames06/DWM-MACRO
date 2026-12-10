@@ -13,6 +13,17 @@ combat:
   mode: hitkill
   hitkill: {poll_s: 0.05, hit_drop_pct: 4.0, confirm_readings: 2, fresh_min_hp_pct: 95.0, dying_check_s: 0.12, reattack_s: 0.6,
     max_attacks_without_hit: 5, extra_tab_attempts: 3}
+  skills:
+    enabled: true
+    only_skills: true
+    gap_s: 0.6
+    cooldown_margin_s: 0.3
+    near_radius_frac: 0.2
+    list:
+    - {name: Habilidade F1, enabled: false, key: F1, cooldown_s: 5.0, area: false, min_monsters: 1, min_ds_pct: 0.0}
+    - {name: Habilidade F2, enabled: false, key: F2, cooldown_s: 5.0, area: false, min_monsters: 1, min_ds_pct: 0.0}
+    - {name: Habilidade F3, enabled: false, key: F3, cooldown_s: 5.0, area: false, min_monsters: 1, min_ds_pct: 0.0}
+    - {name: Habilidade F4, enabled: true, key: F4, cooldown_s: 8.0, area: true, min_monsters: 1, min_ds_pct: 15.0}
 target_panel:
   roi: [0.43021, 0.04825, 0.51094, 0.06623]
   colors: ['#ec4e3b', '#da3c2e', '#c53629', '#b13023', '#812218', '#8a261a', '#8c261b', '#91271c']
@@ -22,7 +33,7 @@ target_panel:
   invalid_tolerance: 25
   min_confidence: 0.5
 target_profiles:
-  only_matching: true
+  only_matching: false
   profiles:
   - name: DemiMeramon
     active: false
@@ -31,7 +42,7 @@ target_profiles:
     tolerance: 20
     min_pixels_pct: 1.0
   - name: Roachmon
-    active: true
+    active: false
     roi: [0.50833, 0.01892, 0.55156, 0.07474]
     colors: ['#806456', '#64524a']
     tolerance: 20
@@ -60,7 +71,7 @@ items:
   max_ineffective: 3
   rules:
   - {name: Recuperar HP, enabled: false, bar: hp, below_pct: 60.0, key: '8', cooldown_s: 5.0}
-  - {name: Recuperar DS, enabled: false, bar: ds, below_pct: 30.0, key: '9', cooldown_s: 5.0}
+  - {name: Recuperar DS, enabled: true, bar: ds, below_pct: 30.0, key: '9', cooldown_s: 10.0}
 monster_detection:
   mode: barra
   roi: [0.13073, 0.193, 0.92396, 0.8666]

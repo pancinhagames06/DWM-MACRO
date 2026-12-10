@@ -23,7 +23,10 @@ def _logs(tmp_path_factory):
 
 @pytest.fixture
 def cfg():
-    return load_config(ROOT / "config" / "config.yaml")
+    # Sempre os PADRÕES do código: o config.yaml da pasta é o do usuário (tempos, modo de combate...)
+    # e mudaria os números esperados pelos testes.
+    from dmo_macro.config import default_config
+    return default_config()
 
 
 def make_env(cfg, **sim_kwargs):

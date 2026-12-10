@@ -66,14 +66,33 @@ if not exist "MacroDMO\MacroDMO.exe" (
     goto fim
 )
 
+rem --- Se voce moveu uma copia do executavel para a Area de Trabalho (Desktop\MacroDMO), atualiza ela tambem.
+rem     A pasta config e a pasta logs dessa copia NAO sao tocadas.
+set "TARGET=%ROOT%MacroDMO\MacroDMO.exe"
+set "WORKDIR=%ROOT%"
+set "DESK="
+for /f "usebackq delims=" %%D in (`powershell -NoProfile -Command "[Environment]::GetFolderPath('Desktop')"`) do set "DESK=%%D"
+if not defined DESK goto atalho
+if not exist "%DESK%\MacroDMO\MacroDMO.exe" goto atalho
+echo Atualizando a copia em "%DESK%\MacroDMO" - config e logs dela sao preservados...
+robocopy "%ROOT%MacroDMO" "%DESK%\MacroDMO" /E /XD config logs /NFL /NDL /NJH /NJS /NP >nul
+if errorlevel 8 goto copia_falhou
+set "TARGET=%DESK%\MacroDMO\MacroDMO.exe"
+set "WORKDIR=%DESK%\MacroDMO"
+echo Copia atualizada.
+goto atalho
+:copia_falhou
+echo [AVISO] Nao foi possivel atualizar a copia em "%DESK%\MacroDMO". Feche o Macro DMO e rode este arquivo de novo.
+
+:atalho
 echo [4/4] Criando o atalho "Macro DMO" na Area de Trabalho...
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$d=[Environment]::GetFolderPath('Desktop'); $s=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $d 'Macro DMO.lnk')); $s.TargetPath='%ROOT%MacroDMO\MacroDMO.exe'; $s.WorkingDirectory='%ROOT%'; $s.IconLocation='%ROOT%assets\icone.ico'; $s.Description='Macro DMO'; $s.Save()"
+  "$d=[Environment]::GetFolderPath('Desktop'); $s=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $d 'Macro DMO.lnk')); $s.TargetPath='%TARGET%'; $s.WorkingDirectory='%WORKDIR%'; $s.IconLocation='%ROOT%assets\icone.ico'; $s.Description='Macro DMO'; $s.Save()"
 
 echo.
 echo ============================================================
 echo   PRONTO!
-echo   Executavel: %ROOT%MacroDMO\MacroDMO.exe
+echo   Executavel: %TARGET%
 echo   Atalho:     "Macro DMO" na Area de Trabalho
 echo.
 echo   A configuracao, os modelos e os logs continuam nesta pasta

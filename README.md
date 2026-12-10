@@ -128,6 +128,33 @@ Na maioria dos farms o monstro **morre num golpe**: a barra de HP só vai descen
 
 > **Ajuste no jogo real:** se monstros ficarem vivos com pouca vida depois da troca, o DMO pode estar cancelando o golpe quando o alvo muda cedo demais. Aumente "Queda mínima para considerar golpe fatal" (ex.: 30–50%) para trocar mais perto do fim da animação. O contador de abates por minuto na aba Combate ajuda a achar o melhor valor.
 
+## 3c3. Patrulha liga/desliga (Farm → Patrulha)
+
+Quando não há monstros por perto, você escolhe o que o macro faz:
+- **"Patrulhar o ninho" desligado:** o personagem **fica parado esperando o respawn** e faz um TAB de verificação a cada 1,5 s (ajustável), sem andar. É o ideal quando as habilidades em área limpam o ninho e os monstros voltam ali mesmo.
+- **"Só patrulhar depois de N s sem monstros":** com a patrulha ligada, o macro primeiro espera o respawn por N segundos e só sai andando se ninguém reaparecer.
+
+## 3c2. Habilidades (Farm → Habilidades)
+
+**O que faz:** usa as habilidades do Digimon (atalhos da barra) em rotação, **respeitando a recarga de cada uma**:
+- **Ordem:** a primeira habilidade pronta da lista é usada; a ordem da lista é a prioridade, ajustável com ▲/▼.
+- **Habilidade em área:** só é usada com pelo menos N monstros perto do personagem. A contagem é feita pelas barrinhas laranja sob os nomes.
+- **DS mínimo:** abaixo dele, a habilidade não é usada. Para repor o DS, ative uma regra de DS em **HP / DS e itens → Itens**.
+- **Alvo:** habilidades só disparam com um monstro validado no painel do alvo, como o ataque básico.
+- **Farm só com habilidades:** com essa opção marcada, o macro nunca usa o ataque básico e espera a próxima habilidade ficar pronta.
+
+**As 4 habilidades vêm desligadas (F1–F4).** Ative as suas e preencha **atalho** e **recarga** com os valores do jogo. A recarga é controlada por tempo, com uma folga de 0,3 s. Se a recarga informada for menor que a real, o jogo simplesmente ignora a tecla. Se for maior, a habilidade fica parada à toa.
+
+**Medido no simulador** (14 monstros agrupados, golpe acertando ~1 s após o comando, como no seu log real; Flower Vine em área com recarga de 8 s e um golpe de alvo único com recarga de 3 s):
+
+| Modo | Abates/min |
+|---|---|
+| Só ataque básico | 40,3 (mesmo ritmo do seu log real) |
+| **Habilidades + ataque básico** | **52,0** (+29%) |
+| Só habilidades | 34,7 (limitado pelas recargas) |
+
+Em nenhum caso uma habilidade foi apertada durante a recarga, e o DS foi reposto com itens. O ganho cresce com o número de monstros que a habilidade em área pega de uma vez: na sua gravação, com o grupo bem juntado, foram ~65/min.
+
 ## 3d. Etapa 2 — CAPTCHA (aba CAPTCHA)
 
 **Instalação do OCR (opcional):** `pip install -r requirements-ocr.txt`. Sem o OCR, a detecção e a pausa funcionam normalmente; só não aparece a leitura sugerida. A documentação do ddddocr lista suporte **até o Python 3.12**. Se a instalação falhar no seu Python 3.14, crie um ambiente com 3.12 (os comandos estão no arquivo).
@@ -196,12 +223,12 @@ Se o diálogo mudar (outra resolução, atualização do jogo), recalibre na aba
 ## 6. Testes
 
 ```powershell
-python -m pytest -q                       # 164 testes
+python -m pytest -q                       # 174 testes
 python run_simulation.py --segundos 300 --itens
 python tools/calibrate.py analisar calibracao/capturas   # análise em lote das capturas
 ```
 
-**Resultado aqui: 164 de 164 passaram** (inclui 11 testes de segundo plano com um jogo simulado que, como o DMO, ignora teclas sem foco).
+**Resultado aqui: 174 de 174 passaram** (inclui 11 testes de segundo plano com um jogo simulado que, como o DMO, ignora teclas sem foco).
 
 | Grupo | O que comprova |
 |---|---|

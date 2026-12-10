@@ -58,6 +58,8 @@ class SimConfig:
     hitkill_anim_s: float = 0.0     # >0: um golpe mata; a barra desce durante a animação
     hit_delay_s: float = 0.0        # tempo entre apertar o ataque e o golpe acertar
     tanky_ids: tuple = ()           # monstros que NÃO morrem num golpe (dano normal)
+    # habilidades: tecla -> {cooldown, ds_cost, aoe_radius}; mata tudo no raio em volta do alvo
+    skills: dict = field(default_factory=dict)
     ds_regen_per_s: float = 0.0
 
 
@@ -86,6 +88,9 @@ class SimGame:
         self.captcha_boxes: dict = {}      # caixas (x, y, w, h) do último desenho
         self.captcha_only_confirm = False  # desenha só um botão "Confirm" (teste de falso positivo)
         self.items_used: list[tuple[float, str]] = []
+        self.skill_ready_at: dict[str, float] = {}
+        self.skill_uses: list[tuple[float, str, int]] = []     # (t, tecla, monstros atingidos)
+        self.skill_ignored: list[tuple[float, str, str]] = []  # (t, tecla, motivo) — em recarga / sem DS
         self.held: set[str] = set()
         self.target = None  # ("m", id) | ("npc", 0)
         self.monsters: list[SimMonster] = []
@@ -213,6 +218,9 @@ class SimGame:
             else:
                 self.ds = min(100.0, self.ds + amount)
             return
+        if combo in self.s.skills:
+            self._use_skill(combo, self.s.skills[combo])
+            return
         if "ALT" in self.held:
             return
         if key == "TAB":
@@ -237,6 +245,40 @@ class SimGame:
                     self.target = None
             else:
                 self.attacks_without_target += 1
+
+    def _kill_or_damage(self, m: SimMonster, dmg: float) -> None:
+        if self.s.hitkill_anim_s > 0 and m.mid not in self.s.tanky_ids:
+            if m.dying_at is None:
+                m.dying_at = self.t + self.s.hit_delay_s
+            return
+        m.hp -= dmg
+        if m.hp <= 1e-6 and m.alive:
+            m.alive = False
+            m.respawn_at = self.t + self.s.respawn_s
+            self.kills += 1
+            if self.target == ("m", m.mid):
+                self.target = None
+
+    def _use_skill(self, key: str, sk: dict) -> None:
+        if self.t < self.skill_ready_at.get(key, -1.0):
+            self.skill_ignored.append((self.t, key, "recarga"))
+            return
+        cost = float(sk.get("ds_cost", 0.0))
+        if self.ds < cost:
+            self.skill_ignored.append((self.t, key, "sem DS"))
+            return
+        tgt = self._target_monster()
+        if tgt is None or not tgt.alive or self._dist(tgt) > self.s.tab_range:
+            self.skill_ignored.append((self.t, key, "sem alvo"))
+            return
+        self.ds -= cost
+        self.skill_ready_at[key] = self.t + float(sk.get("cooldown", 5.0))
+        r = float(sk.get("aoe_radius", 0.0))
+        hit = [m for m in self.monsters if m.alive and math.hypot(m.x - tgt.x, m.y - tgt.y) <= r] if r > 0 else [tgt]
+        for m in hit:
+            self._kill_or_damage(m, float(sk.get("damage", 1.0)))
+        self.skill_uses.append((self.t, key, len(hit)))
+        self.attack_flash_until = self.t + 0.4
 
     def _tab(self) -> None:
         cands = [(self._dist(m), ("m", m.mid)) for m in self.monsters if m.alive and self._dist(m) <= self.s.tab_range]

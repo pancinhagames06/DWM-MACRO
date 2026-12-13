@@ -29,7 +29,12 @@ class BarReader:
         region, _ = crop(frame, c["roi"])
         mask = match_mask(region, c.get("colors", []), c.get("tolerance", 30))
         pixel_pct = float((mask > 0).mean() * 100.0) if mask.size else 0.0
-        fill, conf = bar_fill(mask, c.get("column_fill_ratio", 0.3), c.get("gap_frac", 0.25))
+        text = None
+        if region.size and region.ndim == 3:
+            lo, hi = region.min(axis=2).astype(int), region.max(axis=2).astype(int)
+            # texto branco/cinza claro (e o contorno escuro dele) sobre a barra
+            text = (((lo > 140) & (hi - lo < 70)) | (hi < 25)) & (mask == 0)
+        fill, conf = bar_fill(mask, c.get("column_fill_ratio", 0.3), c.get("gap_frac", 0.25), text)
         min_px = c.get("min_pixels_pct", 5.0)
         if not c.get("colors"):
             r = BarReading(0.0, 0.0, 0.0, False, "nenhuma cor configurada")

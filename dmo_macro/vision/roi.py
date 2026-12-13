@@ -37,7 +37,8 @@ def _close_gaps(cols: np.ndarray, max_gap: int) -> np.ndarray:
     return out
 
 
-def bar_fill(mask: np.ndarray, column_ratio: float = 0.3, gap_frac: float = 0.25) -> tuple[float, float]:
+def bar_fill(mask: np.ndarray, column_ratio: float = 0.3, gap_frac: float = 0.25,
+             ignore: np.ndarray | None = None) -> tuple[float, float]:
     """Preenchimento (0..1) de uma barra horizontal que enche da esquerda
     para a direita, e a confiança da leitura (0..1).
 
@@ -47,7 +48,14 @@ def bar_fill(mask: np.ndarray, column_ratio: float = 0.3, gap_frac: float = 0.25
     """
     if mask.size == 0:
         return 0.0, 0.0
-    cols = (mask > 0).mean(axis=0) >= column_ratio
+    hit = (mask > 0)
+    if ignore is not None and ignore.shape == mask.shape:
+        # pixels do texto escrito sobre a barra não contam nem como cheios nem como vazios
+        valid = (~ignore).sum(axis=0)
+        frac = np.where(valid >= 2, hit.sum(axis=0) / np.maximum(valid, 1), 0.0)
+        cols = (frac >= column_ratio) & (hit.sum(axis=0) >= 1)
+    else:
+        cols = hit.mean(axis=0) >= column_ratio
     n = cols.size
     if not cols.any():
         return 0.0, 0.0

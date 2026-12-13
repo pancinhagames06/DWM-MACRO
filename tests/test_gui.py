@@ -46,7 +46,7 @@ def bvar(binder, key):
 
 def test_builds_all_tabs_and_saves(gui):
     app, root, calls, pickers, path = gui
-    assert app.nb.opts["tabs"] == ["Janela e teclas", "HP / DS e itens", "Farm", "CAPTCHA",
+    assert app.nb.opts["tabs"] == ["Janela e teclas", "HP / DS e itens", "Farm", "Dungeon", "CAPTCHA",
                                    "Temporização e segurança"]
     assert app.groups["Janela e teclas"].opts["tabs"] == ["Janela e entrada", "Teclas"]
     assert app.groups["Farm"].opts["tabs"] == ["Combate", "Habilidades", "Alvo", "Perfis de monstro", "Monstros",
@@ -342,7 +342,9 @@ def test_captcha_alert_and_authorized_resume(gui, tmp_path, monkeypatch):
     sim = app.runner.sim_game
     sim.captcha_text = "Zx9$"
     t0 = time.time()
-    while time.time() - t0 < 8 and app.runner.bot.captcha is None:
+    from dmo_macro.farm import State
+    while time.time() - t0 < 8 and (app.runner.bot.captcha is None
+                                    or app.runner.bot.state != State.CAPTCHA_DETECTED):
         time.sleep(0.05)
     root.run_after()
     alert = app.captcha_alert
@@ -429,3 +431,90 @@ def test_patrol_toggle(gui):
     bvar(app.binder, "patrol_after_idle_s").set("15")
     assert app.cfg.navigation.enabled is False and app.cfg.navigation.patrol_after_idle_s == 15.0
     assert app.save() and load_config(path).navigation.enabled is False
+
+
+def test_save_while_running_applies_to_running_macro(gui):
+    app, root, calls, pickers, path = gui
+    bvar(app.binder, "start_countdown_s").set("0")
+    app.start()
+    time.sleep(0.4)
+    app.cfg["items"]["rules"][1].update(key="0", below_pct=50.0, enabled=True)
+    assert app.save()
+    assert "aplicado ao macro em execução" in app.dirty_lbl.opts["text"]
+    t0 = time.time()
+    while time.time() - t0 < 5 and app.runner.bot.stats.get("config_reloads", 0) == 0:
+        time.sleep(0.05)
+    assert app.runner.bot.items.rules[1]["key"] == "0" and app.runner.bot.items.rules[1]["below_pct"] == 50.0
+    app.stop()
+    app.runner.join(5)
+
+
+def test_skill_zero_cooldown_warning(gui):
+    app, *_ = gui
+    app.skills_tv.selection_set("3")
+    bvar(app.skill_binder, "enabled").set(True)
+    bvar(app.skill_binder, "cooldown_s").set("0")
+    assert "⚠" in app.skills_status.opts["text"]
+    bvar(app.skill_binder, "cooldown_s").set("8")
+    assert "⚠" not in app.skills_status.opts["text"]
+
+
+def test_dungeon_tab_capture_find_and_save(gui, tmp_path):
+    from dmo_macro.sim.game import SimConfig, SimGame
+    app, root, calls, pickers, path = gui
+    app.cfg.dungeon.reenter.template = str(tmp_path / "dg" / "reenter.png")
+    tab = app.dungeon_tab
+    tab.refresh()
+    assert "não cadastrada" in tab.status.opts["text"]
+    g = SimGame(app.cfg, SimConfig(seed=1, npc_pos=None, effects=False,
+                                   dungeon={"bosses": [(0, 6)], "boss_hits": 3}))
+    g.force_button = True
+    app.link.image_override = g.grab()
+    tab.capture_template()
+    _drag(pickers[-1], g.button_box)
+    assert (tmp_path / "dg" / "reenter.png").is_file()
+    assert "Imagem do botão" in tab.status.opts["text"]
+    x, y, w, h = g.button_box
+    assert abs(app.cfg.dungeon.reenter.pos[0] - (x + w / 2) / g.s.width) < 0.01
+    tab.test_find()
+    assert "encontrado em" in tab.status.opts["text"]
+    g.force_button = False
+    app.link.image_override = g.grab()
+    tab.test_find()
+    assert "não encontrado" in tab.status.opts["text"]
+    tab.enabled_var.set(True)
+    tab.pos_vars[1].set("0,5")
+    assert app.cfg.dungeon.enabled and app.cfg.dungeon.reenter.pos[1] == 0.5
+    assert app.save()
+    c2 = load_config(path)
+    assert c2.dungeon.enabled and c2.dungeon.reenter.pos[1] == 0.5
+
+
+def test_buffs_tab_edit_capture_and_save(gui, tmp_path):
+    from dmo_macro.sim.game import SimConfig, SimGame
+    app, root, calls, pickers, path = gui
+    tab = app.buffs_tab
+    app.cfg.buffs.confirm_template = str(tmp_path / "b" / "aviso.png")
+    tab.refresh_preview()
+    assert "não cadastrada" in tab.status.opts["text"]
+    g = SimGame(app.cfg, SimConfig(seed=1, npc_pos=None, effects=False, buffs={"ALT+8": 60.0}))
+    for k, d in (("ALT", True), ("8", True), ("8", False), ("8", True), ("8", False), ("ALT", False)):
+        g.on_key(k, d)
+    app.link.image_override = g.grab()
+    tab.capture()
+    _drag(pickers[-1], g.buff_dialog_box)
+    assert (tmp_path / "b" / "aviso.png").is_file()
+    tab.test_find()
+    assert "Aviso encontrado" in tab.status.opts["text"]
+    tab.tv.selection_set("1")
+    bvar(tab.binder, "enabled").set(True)
+    bvar(tab.binder, "interval_min").set("75")
+    assert tab.tv.item("1")["values"][0] == "✔"
+    tab.add()
+    assert len(app.cfg.buffs.list) == 4
+    tab.delete()
+    assert len(app.cfg.buffs.list) == 3
+    app.cfg.buffs.enabled = True
+    assert app.save()
+    c2 = load_config(path)
+    assert c2.buffs.enabled and c2.buffs.list[1].enabled and c2.buffs.list[1].interval_min == 75.0

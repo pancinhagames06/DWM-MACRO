@@ -15,15 +15,18 @@ combat:
     max_attacks_without_hit: 5, extra_tab_attempts: 3}
   skills:
     enabled: true
-    only_skills: true
+    verify_after_s: 1.2
+    min_ds_drop_pct: 1.0
+    only_skills: false
     gap_s: 0.6
     cooldown_margin_s: 0.3
     near_radius_frac: 0.2
     list:
     - {name: Habilidade F1, enabled: false, key: F1, cooldown_s: 5.0, area: false, min_monsters: 1, min_ds_pct: 0.0}
-    - {name: Habilidade F2, enabled: false, key: F2, cooldown_s: 5.0, area: false, min_monsters: 1, min_ds_pct: 0.0}
+    - {name: F2 DO BLOOM, enabled: true, key: F2, cooldown_s: 22.0, area: false, min_monsters: 1, min_ds_pct: 10.0}
     - {name: Habilidade F3, enabled: false, key: F3, cooldown_s: 5.0, area: false, min_monsters: 1, min_ds_pct: 0.0}
-    - {name: Habilidade F4, enabled: true, key: F4, cooldown_s: 8.0, area: true, min_monsters: 1, min_ds_pct: 15.0}
+    - {name: Habilidade F4, enabled: false, key: F4, cooldown_s: 8.0, area: true, min_monsters: 1, min_ds_pct: 15.0}
+    - {name: HABILIDADE DO KEENAN KRIER, enabled: true, key: '5', cooldown_s: 120.0, area: false, min_monsters: 1, min_ds_pct: 0.0}
 target_panel:
   roi: [0.43021, 0.04825, 0.51094, 0.06623]
   colors: ['#ec4e3b', '#da3c2e', '#c53629', '#b13023', '#812218', '#8a261a', '#8c261b', '#91271c']
@@ -32,6 +35,7 @@ target_panel:
   invalid_colors: []
   invalid_tolerance: 25
   min_confidence: 0.5
+  name_plate: {enabled: true, above_from: 0.019, above_to: 0.004, min_pct: 40.0}
 target_profiles:
   only_matching: false
   profiles:
@@ -70,7 +74,7 @@ items:
   min_gain_pct: 2.0
   max_ineffective: 3
   rules:
-  - {name: Recuperar HP, enabled: false, bar: hp, below_pct: 60.0, key: '8', cooldown_s: 5.0}
+  - {name: Chocolate HP, enabled: true, bar: hp, below_pct: 80.0, key: '0', cooldown_s: 10.0}
   - {name: Recuperar DS, enabled: true, bar: ds, below_pct: 30.0, key: '9', cooldown_s: 10.0}
 monster_detection:
   mode: barra
@@ -92,10 +96,10 @@ captcha:
   confirm_detections: 2
   disappear_confirm: 4
   match_threshold: 0.79
-  min_signals: 1
+  min_signals: 2
   position_tolerance_px: 14
   scale_min: 0.75
-  scale_max: 1.3
+  scale_max: 1.35
   scale_step: 0.05
   templates_dir: templates/captcha
   signals:
@@ -119,6 +123,9 @@ motion:
   downscale: 0.35
   min_response: 0.08
 navigation:
+  enabled: false
+  patrol_after_idle_s: 0.0
+  respawn_probe_s: 1.5
   nest_radius: 6.0
   cell_size: 1.0
   step_duration_s: 0.4
@@ -137,5 +144,37 @@ navigation:
     backward: [0, -1]
     left: [-1, 0]
     right: [1, 0]
+dungeon:
+  enabled: true
+  bosses: 4
+  max_runs: 0
+  walk_step_s: 1.0
+  max_walk_steps: 15
+  tabs_per_try: 2
+  next_boss_wait_s: 8.0
+  probe_s: 0.9
+  boss_timeout_s: 245.0
+  kill_max_hp_pct: 50.0
+  reenter:
+    method: posicao
+    click_mode: auto
+    template: templates/dungeon/reenter.png
+    threshold: 0.8
+    scale_min: 0.8
+    scale_max: 1.25
+    pos: [0.636, 0.425]
+    check_every_s: 0.8
+    check_combat_every_s: 0.5
+    wait_after_last_s: 7.0
+    wait_result_s: 25.0
+    click_retries: 3
+  loading_timeout_s: 90.0
+  settle_s: 2.0
+  skill_after_s: 0.5
+  skill_valid_within_s: 1.5
+  accept_min_conf: 0.3
+  doubt_frames: 30
+  idle_pause_s: 180.0
+  skill_min_conf: 0.85
 recovery: {max_capture_failures: 5, error_retry_s: 2.0, max_error_recoveries: 3}
-logging: {level: INFO, dir: logs, save_debug_frames: true, debug_frame_every_s: 5.0}
+logging: {level: INFO, dir: logs, save_debug_frames: false, debug_frame_every_s: 5.0, max_debug_frames: 300, debug_jpeg_quality: 80}

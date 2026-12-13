@@ -97,3 +97,26 @@ def test_skill_config_validation(tmp_path):
     cfg.combat.skills.list[0].update(enabled=True, key="F12")  # igual ao atalho de parar
     with pytest.raises(ConfigError, match="atalho do macro"):
         save_config(cfg, tmp_path / "b.yaml")
+
+
+def test_skill_that_did_not_fire_gets_its_cooldown_back():
+    m = SkillManager({"enabled": True, "gap_s": 0.6, "cooldown_margin_s": 0.3,
+                      "list": [{"name": "F2", "enabled": True, "key": "F2", "cooldown_s": 20.0, "min_ds_pct": 10},
+                               {"name": "T5", "enabled": True, "key": "5", "cooldown_s": 120.0, "min_ds_pct": 0}]},
+                     "1")
+    c = m.choose(0, 90)
+    assert c.key == "F2"
+    m.used(c, 0, 90)
+    m.verify(1.3, 90.5)                 # DS não caiu: o jogo ignorou a tecla
+    assert m.next_ready_in(1.3) == 0 and m.not_fired == 1
+    assert m.choose(1.3, 90).key == "F2"
+    m.used(m.choose(1.3, 90), 1.3, 90)
+    m.verify(2.6, 80.5)                 # agora saiu (gastou ~9,5%)
+    assert m.choose(3.5, 80).key == "5"  # F2 em recarga de verdade
+    m.used(m.choose(3.5, 80), 3.5, 80)  # habilidade sem DS mínimo não é conferida
+    assert 1 not in m.pending
+    # item de DS no meio da conferência: não cancela a recarga
+    m2 = SkillManager(m.cfg, "1")
+    m2.used(m2.choose(0, 50), 0, 50)
+    m2.verify(1.3, 75, ds_item_recent=True)
+    assert m2.choose(1.3, 75).key == "5"

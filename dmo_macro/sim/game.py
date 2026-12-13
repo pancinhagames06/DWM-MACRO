@@ -30,6 +30,7 @@ class SimMonster:
     strong: bool = False
     respawn_at: float = 0.0
     dying_at: float | None = None  # hitkill: momento em que o golpe fatal acerta
+    boss: bool = False
 
 
 @dataclass
@@ -52,7 +53,7 @@ class SimConfig:
     obstacles: list[tuple[float, float, float, float]] = field(default_factory=list)  # x1,y1,x2,y2
     effects: bool = True
     monsters_at: list[tuple[float, float]] | None = None
-    item_keys: dict = field(default_factory=lambda: {"8": ("hp", 40.0), "9": ("ds", 50.0),
+    item_keys: dict = field(default_factory=lambda: {"8": ("hp", 40.0), "9": ("ds", 50.0), "0": ("ds", 50.0),
                                                        "ALT+3": ("ds", 50.0)})
     ds_per_attack: float = 0.0
     hitkill_anim_s: float = 0.0     # >0: um golpe mata; a barra desce durante a animação
@@ -61,6 +62,12 @@ class SimConfig:
     # habilidades: tecla -> {cooldown, ds_cost, aoe_radius}; mata tudo no raio em volta do alvo
     skills: dict = field(default_factory=dict)
     ds_regen_per_s: float = 0.0
+    # dungeon: {"bosses": [(x, y), ...] (1º absoluto, demais relativos ao jogador), "boss_hits": 6,
+    #           "spawn_delay_s": 2, "button_delay_s": 1.5, "loading_s": 3, "boss_dps": 2,
+    #           "click_works": True}
+    dungeon: dict | None = None
+    # buffs: atalho -> duração (s). Usar com o buff ativo abre o aviso "Same Buff is already effected"
+    buffs: dict = field(default_factory=dict)
 
 
 class SimGame:
@@ -94,7 +101,26 @@ class SimGame:
         self.held: set[str] = set()
         self.target = None  # ("m", id) | ("npc", 0)
         self.monsters: list[SimMonster] = []
-        if self.s.monsters_at is not None:
+        self.dg = self.s.dungeon
+        self.button_at: float | None = None
+        self.button_box: tuple[int, int, int, int] | None = None
+        self.force_button = False
+        self.loading_until = -1.0
+        self.reenters = 0
+        self.buff_until: dict[str, float] = {}
+        self.buff_dialog: str | None = None
+        self.buff_log: list[tuple[float, str, str]] = []   # (t, atalho, aplicado|renovado)
+        self.chat_open = False
+        self.chat_typed = 0
+        self.expelled = False
+        self.button_shown_at = None
+        self.bosses_killed = 0
+        self.clicks: list[tuple[float, int, int]] = []
+        self.click_modes: list[str] = []
+        self._next_boss_at: float | None = None
+        if self.dg is not None:
+            self._start_dungeon()
+        elif self.s.monsters_at is not None:
             for i, (x, y) in enumerate(self.s.monsters_at):
                 self.monsters.append(SimMonster(i, x, y))
         else:
@@ -113,6 +139,100 @@ class SimGame:
         self._bg = self._make_background()
         if clock is not None:
             clock.add_listener(self.advance)
+
+    # ----------------------------------------------------------- dungeon
+    def _start_dungeon(self) -> None:
+        self.px = self.py = 0.0
+        self.hp = 100.0
+        self.target = None
+        self.monsters = []
+        self.button_at = None
+        self._boss_idx = 0
+        self._spawn_boss(absolute=True)
+
+    def _spawn_boss(self, absolute: bool = False) -> None:
+        x, y = self.dg["bosses"][self._boss_idx]
+        if not absolute:
+            x, y = self.px + x, self.py + y
+        self.monsters.append(SimMonster(100 + self._boss_idx, x, y, boss=True))
+        self._next_boss_at = None
+
+    def _dungeon_tick(self, t: float) -> None:
+        if self.t < self.loading_until:
+            return
+        if self.loading_until > 0 and self.reenters and not self.monsters:
+            self._start_dungeon()
+        boss = next((m for m in self.monsters if m.boss and m.alive), None)
+        if boss is not None or self.button_at is not None:
+            return
+        n = len(self.dg["bosses"])
+        if self._next_boss_at is None:
+            if self._boss_idx + 1 < n:
+                self._next_boss_at = t + float(self.dg.get("spawn_delay_s", 2.0))
+            else:
+                self.button_at = t + float(self.dg.get("button_delay_s", 1.5))
+                self.button_shown_at = self.button_at
+        elif t >= self._next_boss_at:
+            self._boss_idx += 1
+            self._spawn_boss()
+
+    def button_visible(self) -> bool:
+        if self.force_button:
+            return True
+        if self.button_at is None or self.t < self.button_at or self.t < self.loading_until:
+            return False
+        ex = self.dg.get("auto_exit_s")
+        if ex is not None and self.t >= self.button_at + float(ex):
+            self.expelled = True   # como o jogo real: tira o jogador da dungeon depois de ~10 s
+            return False
+        return True
+
+    def on_click(self, x: int, y: int, mode: str = "mensagem") -> None:
+        self.clicks.append((self.t, x, y))
+        self.click_modes.append(mode)
+        if not self.dg or not self.dg.get("click_works", True) or not self.button_visible():
+            return
+        if mode not in self.dg.get("click_modes_ok", ("cursor", "mensagem")):
+            return  # como o DMO real: pode ignorar o clique por mensagem (lê o cursor de verdade)
+        bx, by, bw, bh = self.button_box or self._button_rect()
+        if bx <= x <= bx + bw and by <= y <= by + bh:
+            self.reenters += 1
+            self.button_at = None
+            self.monsters = []
+            self.held.clear()
+            self.loading_until = self.t + float(self.dg.get("loading_s", 3.0))
+
+    def _button_rect(self) -> tuple[int, int, int, int]:
+        W, H = self.s.width, self.s.height
+        bw, bh = int(118 * W / 1024), int(34 * W / 1024)
+        cx, cy = int(0.635 * W), int(0.426 * H)
+        return cx - bw // 2, cy - bh // 2, bw, bh
+
+    def _draw_button(self, img: np.ndarray) -> None:
+        W = img.shape[1]
+        bx, by, bw, bh = self._button_rect()
+        k = W / 1024
+        cv2.rectangle(img, (bx - int(150 * k), by - int(90 * k)), (bx + bw + int(40 * k), by + bh + int(30 * k)),
+                      (70, 45, 25), -1)
+        cv2.putText(img, "Dungeon Clear!", (bx - int(130 * k), by - int(50 * k)), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.8 * k, (90, 220, 255), 2, cv2.LINE_AA)
+        cv2.rectangle(img, (bx, by), (bx + bw, by + bh), (150, 100, 40), -1)
+        cv2.rectangle(img, (bx, by), (bx + bw, by + bh), (240, 210, 150), 2)
+        cv2.putText(img, "Re-Enter", (bx + int(14 * k), by + int(24 * k)), cv2.FONT_HERSHEY_SIMPLEX, 0.7 * k,
+                    (255, 255, 255), 2, cv2.LINE_AA)
+        self.button_box = (bx, by, bw, bh)
+
+    def _loading_frame(self) -> np.ndarray:
+        W, H = self.s.width, self.s.height
+        img = np.zeros((H, W, 3), np.uint8)
+        img[:] = (60, 50, 40)
+        img[int(H * 0.1):int(H * 0.9)] = (40, 110, 150)
+        cv2.putText(img, "Loading....", (W // 2 - 60, int(H * 0.78)), cv2.FONT_HERSHEY_SIMPLEX, 0.8,
+                    (255, 255, 255), 2, cv2.LINE_AA)
+        frac = 1 - max(0.0, self.loading_until - self.t) / float(self.dg.get("loading_s", 3.0))
+        cv2.rectangle(img, (int(W * 0.3), int(H * 0.8)), (int(W * (0.3 + 0.4 * frac)), int(H * 0.81)),
+                      (255, 200, 40), -1)
+        return img
 
     # ----------------------------------------------------------- mundo
     def _spawn_pos(self) -> tuple[float, float]:
@@ -161,6 +281,8 @@ class SimGame:
         if tgt is not None and tgt.alive and self._dist(tgt) <= self.s.tab_range:
             in_combat = True
             dps = self.s.strong_dps if tgt.strong else self.s.normal_dps
+            if tgt.boss:
+                dps = float(self.dg.get("boss_dps", 2.0))
             self.hp = max(0.0, self.hp - dps * dt)
         if not in_combat:
             self.hp = min(100.0, self.hp + self.s.regen_per_s * dt)
@@ -174,9 +296,12 @@ class SimGame:
                     self.kills += 1
                     if self.target == ("m", m.mid):
                         self.target = None
-            if not m.alive and t >= m.respawn_at:
+            if not m.alive and not m.boss and t >= m.respawn_at:
                 m.x, m.y = self._spawn_pos()
                 m.hp, m.alive = 1.0, True
+
+        if self.dg is not None:
+            self._dungeon_tick(t)
 
     def _dist(self, m) -> float:
         return math.hypot(m.x - self.px, m.y - self.py)
@@ -198,6 +323,10 @@ class SimGame:
             self._fake_active = False
 
     def on_key(self, key: str, down: bool) -> None:
+        if self.t < self.loading_until:
+            self.ignored_keys += 1
+            self.held.discard(key)
+            return
         if not (self.focused or self._fake_active):
             self.ignored_keys += 1
             self.held.discard(key)
@@ -210,6 +339,33 @@ class SimGame:
         if not down:
             return
         combo = f"ALT+{key}" if "ALT" in self.held and key != "ALT" else key
+        if key == "ALT":
+            return
+        if self.chat_open:              # como no DMO: com o chat aberto as teclas viram texto
+            if key in ("ENTER", "ESC"):
+                self.chat_open = False
+            else:
+                self.chat_typed += 1
+            return
+        if self.buff_dialog is not None:
+            if key == "ENTER":
+                k = self.buff_dialog
+                self.buff_until[k] = self.t + float(self.s.buffs[k])
+                self.buff_log.append((self.t, k, "renovado"))
+                self.buff_dialog = None
+            elif key == "ESC":
+                self.buff_dialog = None
+            return                      # o aviso segura as outras teclas
+        if combo in self.s.buffs:
+            if self.buff_until.get(combo, -1) > self.t:
+                self.buff_dialog = combo
+            else:
+                self.buff_until[combo] = self.t + float(self.s.buffs[combo])
+                self.buff_log.append((self.t, combo, "aplicado"))
+            return
+        if key == "ENTER":
+            self.chat_open = True
+            return
         if combo in self.s.item_keys:
             bar, amount = self.s.item_keys[combo]
             self.items_used.append((self.t, combo))
@@ -234,7 +390,7 @@ class SimGame:
                     m.dying_at = self.t + self.s.hit_delay_s
                     self.attack_flash_until = self.t + 0.3
             elif m is not None and m.alive and self._dist(m) <= self.s.tab_range:
-                m.hp -= self.s.damage_per_hit
+                m.hp -= (1.0 / float(self.dg.get("boss_hits", 6))) if m.boss else self.s.damage_per_hit
                 self.attacks_landed += 1
                 self.ds = max(0.0, self.ds - self.s.ds_per_attack)
                 self.attack_flash_until = self.t + 0.3
@@ -242,12 +398,15 @@ class SimGame:
                     m.alive = False
                     m.respawn_at = self.t + self.s.respawn_s
                     self.kills += 1
+                    self.bosses_killed += m.boss
                     self.target = None
             else:
                 self.attacks_without_target += 1
 
     def _kill_or_damage(self, m: SimMonster, dmg: float) -> None:
-        if self.s.hitkill_anim_s > 0 and m.mid not in self.s.tanky_ids:
+        if m.boss:
+            dmg = 1.0 / float(self.dg.get("boss_hits", 6)) * 2  # habilidade = 2 golpes
+        elif self.s.hitkill_anim_s > 0 and m.mid not in self.s.tanky_ids:
             if m.dying_at is None:
                 m.dying_at = self.t + self.s.hit_delay_s
             return
@@ -256,6 +415,7 @@ class SimGame:
             m.alive = False
             m.respawn_at = self.t + self.s.respawn_s
             self.kills += 1
+            self.bosses_killed += m.boss
             if self.target == ("m", m.mid):
                 self.target = None
 
@@ -303,6 +463,8 @@ class SimGame:
         W, H = self.s.width, self.s.height
         if self.t < self.black_capture_until:
             return np.zeros((H, W, 3), np.uint8)
+        if self.dg is not None and self.t < self.loading_until:
+            return self._loading_frame()
         bs = self._bg.shape[0]
         cx = bs / 2 + self.px * self.ppu
         cy = bs / 2 - self.py * self.ppu
@@ -319,6 +481,10 @@ class SimGame:
             if not m.alive:
                 continue
             sx, sy = self.world_to_screen(m.x, m.y)
+            if m.boss:  # chefe: grande, sem a barrinha laranja de nome
+                cv2.ellipse(img, (sx, sy), (int(60 * u), int(50 * u)), 0, 0, 360, (90, 140, 60), -1)
+                cv2.ellipse(img, (sx, sy), (int(60 * u), int(50 * u)), 0, 0, 360, (30, 50, 20), 3)
+                continue
             ax, ay = int(22 * u), int(28 * u)
             color = (20, 110, 235) if not m.strong else (10, 90, 225)  # laranja (BGR)
             cv2.ellipse(img, (sx, sy), (ax, ay), 0, 0, 360, color, -1)
@@ -333,6 +499,10 @@ class SimGame:
         if self.s.effects:
             self._effects(img)
         self._ui(img)
+        if self.dg is not None and self.button_visible():
+            self._draw_button(img)
+        if self.buff_dialog is not None:
+            self._draw_buff_dialog(img)
         if self.captcha_text is not None or self.captcha_only_confirm:
             self._draw_captcha(img)
         return img
@@ -439,6 +609,27 @@ class SimGame:
             cv2.putText(img, text, ((x1 + x2 - tw) // 2, y1 + (h + th) // 2), cv2.FONT_HERSHEY_SIMPLEX, fs,
                         (230, 230, 230), 1, cv2.LINE_AA)
 
+    def _draw_buff_dialog(self, img: np.ndarray) -> None:
+        H, W = img.shape[:2]
+        k = W / 1024
+        x, y = int(0.41 * W), int(0.24 * H)
+        cv2.rectangle(img, (x, y), (x + int(190 * k), y + int(85 * k)), (60, 30, 10), -1)
+        cv2.putText(img, "Notice", (x + int(75 * k), y + int(14 * k)), cv2.FONT_HERSHEY_SIMPLEX, 0.4 * k,
+                    (230, 230, 230), 1, cv2.LINE_AA)
+        cv2.putText(img, "Same Buff is already effected.", (x + int(12 * k), y + int(34 * k)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.38 * k, (40, 230, 60), 1, cv2.LINE_AA)
+        cv2.putText(img, "Do you want to change the Buff", (x + int(10 * k), y + int(48 * k)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.38 * k, (40, 230, 60), 1, cv2.LINE_AA)
+        self.buff_dialog_box = (x + int(8 * k), y + int(22 * k), int(175 * k), int(30 * k))
+
+    def _plate(self, img: np.ndarray) -> None:
+        """Placa azul-marinho com o nome, acima da barra do alvo (como no DMO)."""
+        H, W = img.shape[:2]
+        r = self.cfg.target_panel.roi
+        x1, x2 = int(r[0] * W), int(r[2] * W)
+        y1 = int(r[1] * H)
+        cv2.rectangle(img, (x1, max(0, y1 - int(0.021 * H))), (x2, max(0, y1 - int(0.002 * H))), (75, 38, 18), -1)
+
     def _ui(self, img: np.ndarray) -> None:
         b = self.cfg.bars
         self._bar(img, b.digimon_hp.roi, self.hp / 100.0, self.HP_ROWS, f"{int(self.hp * 400)} / 40000")
@@ -447,8 +638,10 @@ class SimGame:
             if self.target[0] == "m":
                 m = self._target_monster()
                 if m is not None and m.alive:
+                    self._plate(img)
                     self._bar(img, self.cfg.target_panel.roi, m.hp, self.HP_ROWS, f"{int(m.hp * 100)} %")
             else:
+                self._plate(img)
                 self._bar(img, self.cfg.target_panel.roi, 1.0, self.NPC_ROWS, "100 %")
 
 

@@ -109,3 +109,23 @@ def test_items_not_used_while_paused(cfg):
     clock.add_listener(lambda t, dt: bot.control.pause("teste") if t >= 2.0 and not bot.control.paused else None)
     bot.run(max_time=30)
     assert all(t < 2.2 for t, _ in game.items_used)
+
+
+def test_more_urgent_hp_item_fires_while_first_is_being_checked(cfg):
+    from dmo_macro.input_backend import RecordingInput
+    from dmo_macro.items import ItemManager
+    from dmo_macro.sim.game import SimConfig, SimGame
+    cfg["items"].rules = [
+        {"name": "Chocolate", "enabled": True, "bar": "hp", "below_pct": 80.0, "key": "0", "cooldown_s": 10.0},
+        {"name": "Poção forte", "enabled": True, "bar": "hp", "below_pct": 45.0, "key": "8", "cooldown_s": 5.0},
+    ]
+    g = SimGame(cfg, SimConfig(seed=1, npc_pos=None, effects=False, item_keys={}))
+    inp = RecordingInput()
+    im = ItemManager(cfg["items"], cfg.bars, inp, lambda s: None)
+    g.hp = 70
+    im.check(g.grab(), 0.0)
+    assert im.check(g.grab(), 0.1) == ["Chocolate"]
+    g.hp = 30                     # golpe forte de chefe logo depois
+    im.check(g.grab(), 1.0)
+    assert im.check(g.grab(), 1.1) == ["Poção forte"]   # não espera a conferência do chocolate
+    assert [k for k, d in inp.events if d] == ["0", "8"]

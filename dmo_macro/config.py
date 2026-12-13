@@ -112,6 +112,8 @@ DEFAULTS: dict = {
         # Habilidades do Digimon (atalhos da barra), usadas em rotação respeitando a recarga
         "skills": {
             "enabled": False,
+            "verify_after_s": 1.2,        # habilidade com DS mínimo > 0: se o DS não cair, ela não saiu
+            "min_ds_drop_pct": 1.0,
             "only_skills": False,         # True: nunca usa o ataque básico; espera a próxima habilidade
             "gap_s": 0.6,                 # intervalo mínimo entre duas habilidades (tempo do golpe)
             "cooldown_margin_s": 0.3,     # folga somada à recarga informada
@@ -132,6 +134,9 @@ DEFAULTS: dict = {
         "invalid_colors": [],
         "invalid_tolerance": 25,
         "min_confidence": 0.5,
+        # o painel de alvo do DMO tem uma placa azul-marinho com o nome logo acima da barra; sem ela,
+        # a "barra" é só o cenário com cor parecida (cristal vermelho, fogo…)
+        "name_plate": {"enabled": True, "above_from": 0.019, "above_to": 0.004, "min_pct": 40.0},
     },
     # Perfis opcionais: só ataca se a região do alvo corresponder a um perfil ativo
     "target_profiles": {"only_matching": False, "profiles": []},
@@ -231,8 +236,61 @@ DEFAULTS: dict = {
         "origin_match_threshold": 0.55,
         "direction_vectors": {"forward": [0, 1], "backward": [0, -1], "left": [-1, 0], "right": [1, 0]},
     },
+    # Modo dungeon (ex.: Holy Beast Dungeon [Solo]): chefes em sequência, andar até o chefe,
+    # contar as vitórias e clicar em Re-Enter para recomeçar.
+    "dungeon": {
+        "enabled": False,
+        "bosses": 4,                     # chefes por entrada
+        "max_runs": 0,                   # 0 = sem limite
+        "walk_step_s": 1.0,              # cada passo: segura "frente" por N s e depois faz TAB
+        "max_walk_steps": 15,            # passos sem achar o chefe → pausa e avisa
+        "tabs_per_try": 2,
+        "next_boss_wait_s": 8.0,         # após vencer um chefe: espera N s parado (TAB) antes de andar
+        "probe_s": 0.7,                  # intervalo dos TABs de espera
+        "boss_timeout_s": 240.0,         # luta com o mesmo chefe por mais que isso → procura de novo
+        "kill_max_hp_pct": 50.0,         # alvo some com HP abaixo disso = chefe vencido (golpes de chefe tiram muito)
+        "reenter": {
+            "method": "modelo",          # onde clicar — modelo: no botão achado | posicao: num ponto fixo
+            "click_mode": "auto",        # auto: cursor real com o jogo em foco, senão mensagem; alterna se falhar
+            "template": "templates/dungeon/reenter.png",
+            "threshold": 0.80,
+            "scale_min": 0.8,
+            "scale_max": 1.25,
+            "pos": [0.635, 0.426],       # usado no método 'posicao' (fração da área do jogo)
+            "check_every_s": 0.5,        # procura o botão enquanto não há chefe selecionado
+            "check_combat_every_s": 0.5, # durante a luta (busca rápida <1 ms, no último lugar do botão)
+            "wait_after_last_s": 7.0,    # sem imagem do botão: clica N s após o último chefe (resultado aparece em 5–9 s)
+            "wait_result_s": 25.0,       # com a imagem: espera o "Dungeon Result" por até N s após o último chefe
+            "click_retries": 3,
+        },
+        "loading_timeout_s": 90.0,
+        "settle_s": 2.0,                 # depois do carregamento, espera a tela assentar
+        "skill_after_s": 0.5,            # habilidades só depois de o chefe estar selecionado há N s…
+        "skill_valid_within_s": 1.5,     # …e com uma leitura firme do painel do alvo nos últimos N s
+        "accept_min_conf": 0.3,          # painel de chefe com leitura abaixo disso não conta como alvo
+        "doubt_frames": 30,              # quadros seguidos de leitura duvidosa antes de largar o chefe (~4 s)
+        "idle_pause_s": 180.0,           # sem chefe e sem Re-Enter por N s → pausa e avisa
+    },
+    # Buffs: itens de buff na barra de atalhos, renovados antes de acabar
+    "buffs": {
+        "enabled": False,
+        "list": [
+            {"name": "Buff 1", "enabled": False, "key": "ALT+8", "interval_min": 90.0},
+            {"name": "Buff 2", "enabled": False, "key": "ALT+9", "interval_min": 90.0},
+            {"name": "Buff 3", "enabled": False, "key": "ALT+0", "interval_min": 90.0},
+        ],
+        "confirm_template": "templates/buffs/aviso_buff.png",   # texto "Same Buff is already effected"
+        "threshold": 0.70,
+        "confirm_key": "ENTER",          # só é apertada com o aviso visível (Enter sem aviso abre o chat)
+        "dialog_wait_s": 1.2,
+        "confirm_wait_s": 0.6,
+        "gap_s": 0.8,
+        "check_every_s": 5.0,
+        "state_file": "config/estado_buffs.json",
+    },
     "recovery": {"max_capture_failures": 5, "error_retry_s": 2.0, "max_error_recoveries": 3},
-    "logging": {"level": "INFO", "dir": "logs", "save_debug_frames": False, "debug_frame_every_s": 5.0},
+    "logging": {"level": "INFO", "dir": "logs", "save_debug_frames": False, "debug_frame_every_s": 5.0,
+                "max_debug_frames": 300, "debug_jpeg_quality": 80},
 }
 
 # Seções de arquivos antigos (v1, HSV) que podem ser aproveitadas sem risco
@@ -308,6 +366,12 @@ def validate(cfg: Section) -> None:
         if not 0 < float(r.below_pct) <= 100:
             raise ConfigError(f"item '{r.get('name')}': limite deve estar entre 0 e 100%")
 
+    for b in (cfg.get("buffs") or {}).get("list", []):
+        if b.get("enabled"):
+            _check_key(f"buff '{b.get('name')}'", b.get("key"))
+            if float(b.get("interval_min", 0)) < 1:
+                raise ConfigError(f"buff '{b.get('name')}': intervalo deve ser de pelo menos 1 min")
+
     from .input_backend import BACKENDS
     if cfg.input.backend not in BACKENDS:
         raise ConfigError(f"input.backend deve ser um de: {', '.join(BACKENDS)}")
@@ -336,6 +400,17 @@ def validate(cfg: Section) -> None:
             raise ConfigError(f"habilidade '{sk.get('name')}': recarga não pode ser negativa")
         if int(sk.get("min_monsters", 1)) < 1:
             raise ConfigError(f"habilidade '{sk.get('name')}': mínimo de monstros deve ser >= 1")
+    dg = cfg.get("dungeon") or {}
+    if dg:
+        if int(dg.get("bosses", 1)) < 1:
+            raise ConfigError("dungeon.bosses deve ser >= 1")
+        if dg.reenter.get("click_mode", "auto") not in ("auto", "cursor", "mensagem"):
+            raise ConfigError("dungeon.reenter.click_mode deve ser auto|cursor|mensagem")
+        if dg.reenter.get("method") not in ("modelo", "posicao"):
+            raise ConfigError("dungeon.reenter.method deve ser 'modelo' ou 'posicao'")
+        pos = dg.reenter.get("pos")
+        if not (isinstance(pos, list) and len(pos) == 2 and all(0 <= float(v) <= 1 for v in pos)):
+            raise ConfigError("dungeon.reenter.pos deve ser [x, y] entre 0 e 1")
     if cfg.combat.mode not in ("normal", "hitkill"):
         raise ConfigError("combat.mode deve ser 'normal' ou 'hitkill'")
     if cfg.monster_detection.mode not in ("barra", "mancha"):
@@ -350,7 +425,8 @@ def validate(cfg: Section) -> None:
     hk = [str(v).upper() for v in cfg.hotkeys.values()]
     used = ({str(v).upper() for v in cfg["keys"].values()}
             | {str(r.key).upper() for r in cfg["items"].rules if r.enabled}
-            | {str(k.get("key")).upper() for k in cfg.combat.get("skills", {}).get("list", []) or [] if k.get("enabled")})
+            | {str(k.get("key")).upper() for k in cfg.combat.get("skills", {}).get("list", []) or [] if k.get("enabled")}
+            | {str(b.get("key")).upper() for b in (cfg.get("buffs") or {}).get("list", []) or [] if b.get("enabled")})
     clash = used.intersection(hk)
     if clash:
         raise ConfigError(f"atalho do macro igual a uma tecla do jogo: {', '.join(sorted(clash))}")
@@ -381,6 +457,12 @@ def load_config(path: str | Path = "config/config.yaml", overrides: dict | None 
         oc["charset"] = CHARSET_UPPER
         notes.append("CAPTCHA: lista de caracteres atualizada para só maiúsculas (o CAPTCHA real usa maiúsculas); "
                      "use 'Maiúsculas e minúsculas' na aba CAPTCHA se precisar")
+    rr = data.get("dungeon", {}).get("reenter", {})
+    if path.exists() and float(rr.get("wait_after_last_s", 4.0)) == 30.0:
+        rr["wait_after_last_s"] = 7.0   # padrão antigo: longo demais, o jogo tira da dungeon em ~10 s
+        notes.append("Dungeon: espera pelo Re-Enter sem imagem ajustada de 30 s para 7 s")
+    if path.exists() and float(rr.get("wait_after_last_s", 7.0)) == 4.0:
+        rr["wait_after_last_s"] = 7.0   # 4 s era cedo demais: o resultado aparece 5–9 s após o último chefe
     if overrides:
         _deep_merge(data, overrides)
     data["config_version"] = CONFIG_VERSION

@@ -189,6 +189,50 @@ class GameLink:
         return (f"TAB por {cfg.input.backend} {where}: {verdict} "
                 f"(antes: {before.reason}; depois: {after.reason})")
 
+    def find_reenter(self, cfg, frame=None):
+        """Procura o botão Re-Enter na tela atual. Retorna (ButtonMatch, frame)."""
+        from ..vision.button import ButtonFinder
+        r = cfg.dungeon.reenter
+        frame = self.capture(cfg) if frame is None else frame
+        f = ButtonFinder.from_file(r.template, r.threshold, r.scale_min, r.scale_max)
+        return f.find(frame), frame
+
+    def test_click(self, cfg) -> str:
+        """Clica no Re-Enter como o macro faria e confere, pela imagem do botão, se o jogo aceitou.
+        No modo 'auto' tenta o cursor real (com o jogo em foco) e depois a mensagem."""
+        if self.simulate:
+            game = self._sim_game(cfg)
+            m, frame = self.find_reenter(cfg)
+            game.on_click(*(m.center if m.found else (0, 0)))
+            return "simulador: clique enviado" if m.found else "simulador: botão não está na tela"
+        hwnd = self._hwnd(cfg)
+        r = cfg.dungeon.reenter
+        m, frame = self.find_reenter(cfg)
+        if not m.found:
+            return (f"o botão Re-Enter não está na tela ({m.detail}). Faça o teste com a tela 'Dungeon Result' "
+                    f"aberta — lembre que o jogo tira você da dungeon em ~10 s")
+        pt = (int(float(r.pos[0]) * frame.shape[1]), int(float(r.pos[1]) * frame.shape[0])) \
+            if r.method == "posicao" else m.center
+        focused = win32.foreground_window() == hwnd
+        mode = r.get("click_mode", "auto")
+        modes = (["cursor", "mensagem"] if focused else ["mensagem"]) if mode == "auto" else [mode]
+        inp = self._backend(cfg, hwnd)
+        tried = []
+        for md in modes:
+            try:
+                inp.click(*pt, md)
+            except Exception as exc:
+                tried.append(f"{md}: falhou ({exc})")
+                continue
+            time.sleep(1.2)
+            after, _ = self.find_reenter(cfg)
+            if not after.found:
+                return (f"clique em {pt} por {'CURSOR do mouse' if md == 'cursor' else 'MENSAGEM'} funcionou: "
+                        f"o botão sumiu (a dungeon deve estar carregando). {'; '.join(tried)}")
+            tried.append(f"{md}: o botão continuou na tela")
+        hint = "" if focused else " Deixe o jogo em primeiro plano para o macro poder usar o cursor do mouse."
+        return f"clique em {pt}: nenhum método funcionou ({'; '.join(tried)}).{hint}"
+
     def measure_movement(self, cfg, duration: float = 1.0) -> tuple[str, float | None]:
         """Segura cada tecla de movimento e mede o deslocamento do cenário.
         Retorna (relatório, px_per_unit sugerido ou None)."""
@@ -254,6 +298,8 @@ STATE_LABELS = {
     State.CAPTCHA_DETECTED: ("CAPTCHA — responda no jogo e autorize a retomada", "#c62828"),
     State.ERROR: ("Erro — tentando recuperar", "#c62828"),
     State.STOPPED: ("Parado", "#616161"),
+    State.DUNGEON_REENTER: ("Dungeon concluída — clicando em Re-Enter", "#6a1b9a"),
+    State.DUNGEON_LOADING: ("Dungeon carregando", "#6a1b9a"),
 }
 
 
@@ -288,6 +334,9 @@ class FarmRunner:
         if self.running:
             raise RuntimeError("o macro já está em execução")
         cfg = load_config(cfg_path)
+        # cada Iniciar é uma sessão de registro nova; só ficam a última e a penúltima
+        from ..logging_setup import start_session
+        start_session(cfg.logging.dir)
         self.control = ControlFlags()
         if self.link.simulate:
             from ..sim.game import SimConfig, SimGame
@@ -350,6 +399,13 @@ class FarmRunner:
 
         self.thread = threading.Thread(target=work, name="farm", daemon=True)
         self.thread.start()
+
+    def apply_config(self, cfg_path) -> bool:
+        """Aplica a configuração salva ao macro em execução. Retorna se havia um macro rodando."""
+        if not self.running or self.bot is None:
+            return False
+        self.bot.request_config(load_config(cfg_path))
+        return True
 
     def authorize_captcha(self) -> None:
         if self.control is not None:

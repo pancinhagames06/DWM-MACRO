@@ -155,6 +155,26 @@ Quando não há monstros por perto, você escolhe o que o macro faz:
 
 Em nenhum caso uma habilidade foi apertada durante a recarga, e o DS foi reposto com itens. O ganho cresce com o número de monstros que a habilidade em área pega de uma vez: na sua gravação, com o grupo bem juntado, foram ~65/min.
 
+## 3c4. Modo dungeon (aba Dungeon)
+
+Para dungeons de chefes em sequência, como a **Holy Beast Dungeon [Solo]** (Xuanwumon → Zhuqiaomon →
+Baihumon → Qinglongmon). O ciclo:
+
+1. **Chegar no chefe** — faz TAB; se nada for selecionado, segura a tecla *frente* (aba Teclas) por um
+   passo e tenta de novo. O 1º chefe de cada entrada fica longe; os seguintes aparecem perto, então depois
+   de vencer um chefe o macro espera parado (TAB de verificação) antes de voltar a andar.
+2. **Lutar** — ataque básico + habilidades da lista (Farm → Habilidades: ex. F2 do Digimon e F5 do Tamer,
+   com a recarga real). Na dungeon o macro **nunca troca de alvo no meio da luta**: o modo hitkill e as
+   trocas por queda/HP baixo ficam desligados contra chefes. HP/DS ficam com as regras de Itens.
+3. **Contar** — o chefe sumir com a barra baixa conta como vencido (`chefe 2/4 vencido` no registro).
+4. **Re-Enter** — o macro procura a imagem do botão na tela, clica, espera a tela de carregamento passar e
+   recomeça. Plano B: clicar numa posição fixa.
+
+Configuração: abra a dungeon até a tela de conclusão e use **Capturar imagem do botão…** (arraste em volta
+só do botão Re-Enter), depois **Testar clique**. Se o botão continuar na tela, o método de envio não aceita
+cliques: troque em Janela e entrada. Se algo sair do esperado (chefe não encontrado após N passos, botão
+que não aparece, carregamento longo demais), o macro **pausa e explica o motivo** em vez de insistir.
+
 ## 3d. Etapa 2 — CAPTCHA (aba CAPTCHA)
 
 **Instalação do OCR (opcional):** `pip install -r requirements-ocr.txt`. Sem o OCR, a detecção e a pausa funcionam normalmente; só não aparece a leitura sugerida. A documentação do ddddocr lista suporte **até o Python 3.12**. Se a instalação falhar no seu Python 3.14, crie um ambiente com 3.12 (os comandos estão no arquivo).

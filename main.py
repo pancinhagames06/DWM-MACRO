@@ -24,7 +24,7 @@ def run_console(cfg_path: str) -> int:
     except ConfigError as exc:
         print(f"Erro na configuração: {exc}\nAbra a interface (python main.py) para corrigir.")
         return 2
-    setup_logging(cfg.logging.level, cfg.logging.dir)
+    setup_logging(cfg.logging.level, cfg.logging.dir, to_file=False)   # a sessão começa no runner.start
     log = get_logger("main")
     if not win32.IS_WINDOWS:
         log.error("o modo console controla o jogo pela API do Windows; execute no Windows "

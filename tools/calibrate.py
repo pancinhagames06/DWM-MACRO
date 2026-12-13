@@ -68,7 +68,7 @@ def main():
             print(f"[ignorado] {f}")
             continue
         img, lines = analyze_frame(cfg, frame)
-        cv2.imwrite(str(out / f"{f.stem}_anotado.png"), img)
+        cv2.imwrite(str(out / f"{f.stem}_anotado.jpg"), img, [cv2.IMWRITE_JPEG_QUALITY, 85])
         print(f"{f.name} ({frame.shape[1]}x{frame.shape[0]}): " + " | ".join(lines))
     print(f"imagens anotadas em {out}")
 

@@ -71,7 +71,12 @@ class ItemManager:
         self._verify(readings, now)
 
         used: list[str] = []
-        busy_bars = {r["bar"] for r, s in zip(self.rules, self.states) if s.pending_since is not None}
+        # barra "ocupada" enquanto um item dela é conferido — mas uma regra MAIS urgente (limite menor,
+        # outro atalho) pode disparar mesmo assim: numa queda forte não dá para esperar a conferência
+        busy: dict[str, float] = {}
+        for r, s in zip(self.rules, self.states):
+            if s.pending_since is not None:
+                busy[r["bar"]] = min(busy.get(r["bar"], 1e9), float(r["below_pct"]))
         # mais urgente primeiro (menor limite)
         for r, s in sorted(active, key=lambda rs: float(rs[0]["below_pct"])):
             rd = readings[r["bar"]]
@@ -81,12 +86,14 @@ class ItemManager:
             s.streak = s.streak + 1 if rd.pct < float(r["below_pct"]) else 0
             if s.streak < int(self.cfg.get("confirm_readings", 2)):
                 continue
-            if r["bar"] in busy_bars or now - s.last_use < float(r.get("cooldown_s", 5.0)):
+            if now - s.last_use < float(r.get("cooldown_s", 5.0)):
+                continue
+            if r["bar"] in busy and float(r["below_pct"]) >= busy[r["bar"]]:
                 continue
             if now - self.last_global < float(self.cfg.get("global_cooldown_s", 0.8)):
                 continue
             self._use(r, s, rd, now)
-            busy_bars.add(r["bar"])
+            busy[r["bar"]] = min(busy.get(r["bar"], 1e9), float(r["below_pct"]))
             used.append(r.get("name", r["key"]))
         return used
 

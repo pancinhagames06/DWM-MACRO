@@ -7,6 +7,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 os.chdir(ROOT)
+os.environ["DMO_NO_SESSION"] = "1"   # testes não criam nem apagam sessões de registro na pasta logs/
 
 from dmo_macro.clock import SimClock  # noqa: E402
 from dmo_macro.config import load_config  # noqa: E402

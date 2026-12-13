@@ -26,6 +26,9 @@ from .items import ItemManager
 from .skills import SkillManager
 from .logging_setup import get_logger
 from .navigation import PatrolPlanner, PositionEstimator
+from .buffs import BuffManager
+from .logging_setup import session_dir
+from .vision.button import ButtonFinder
 from .vision.debug import annotate
 from .vision.hp import HPMonitor
 from .vision.monsters import MonsterDetector
@@ -45,6 +48,8 @@ class State(str, Enum):
     PATROLLING = "PATROLLING"
     PAUSED = "PAUSED"
     CAPTCHA_DETECTED = "CAPTCHA_DETECTED"
+    DUNGEON_REENTER = "DUNGEON_REENTER"
+    DUNGEON_LOADING = "DUNGEON_LOADING"
     ERROR = "ERROR"
     STOPPED = "STOPPED"
 
@@ -153,6 +158,9 @@ class FarmBot:
         self.validator = TargetValidator(cfg.target_panel, cfg.target_profiles)
         self.hp = HPMonitor(cfg.hp, cfg.bars.digimon_hp)
         self.items = ItemManager(cfg["items"], cfg.bars, inp, self.wait, cfg.input.get("key_press_duration_s", 0.05))
+        self.buffs = BuffManager(cfg.get("buffs"), inp, self.wait, self.clock.now, self._grab_plain,
+                                 cfg.input.get("key_press_duration_s", 0.05))
+        self.last_buff_check = -1e9
         self.motion = MotionEstimator(cfg.motion.roi, cfg.motion.get("downscale", 0.35),
                                       cfg.motion.get("min_response", 0.08))
         self.estimator = PositionEstimator(cfg.navigation)
@@ -174,6 +182,7 @@ class FarmBot:
         self.combat_start_t = 0.0
         self.target_lost_frames = 0
         self.last_target_hp = 1.0
+        self.last_target_conf = 1.0
         self.avoid_target_hp: float | None = None  # HP do alvo abandonado (troca por queda de HP)
         self.last_debug_save = -1e9
         self.last_frame: np.ndarray | None = None
@@ -201,6 +210,26 @@ class FarmBot:
         self.stats["skills_used"] = 0
         self.skills = SkillManager(cfg.combat.get("skills"), self.keys["attack"])
         self.max_distance_seen = 0.0
+        # dungeon
+        self.dg_kills = 0
+        self.dg_runs = 0
+        self.dg_walk_steps = 0
+        self.dg_tabbed = False
+        self.dg_last_kill_t = -1e9
+        self.dg_run_start_t = 0.0
+        self.dg_last_btn_check = -1e9
+        self.dg_btn: tuple[int, int] | None = None
+        self.dg_clicks = 0
+        self.dg_load_phase = ""
+        self.dg_load_start = 0.0
+        self.dg_run_times: list[float] = []
+        self.dg_doubt_frames = 0
+        self.debug_saved = 0
+        self.dg_idle_since = 0.0
+        self.last_valid_t = -1e9
+        self._dg_finder = None
+        self._dg_finder_key = None
+        self.stats.update({"dungeon_bosses": 0, "dungeon_runs": 0, "dungeon_walk_steps": 0, "dungeon_clicks": 0})
         self._handlers = {
             State.INITIALIZING: self._st_initializing,
             State.SEARCHING_TARGET: self._st_searching,
@@ -210,9 +239,123 @@ class FarmBot:
             State.PATROLLING: self._st_patrolling,
             State.PAUSED: self._st_paused,
             State.ERROR: self._st_error,
+            State.DUNGEON_REENTER: self._st_dungeon_reenter,
+            State.DUNGEON_LOADING: self._st_dungeon_loading,
         }
 
+    @property
+    def dungeon(self) -> bool:
+        return bool((self.cfg.get("dungeon") or {}).get("enabled"))
+
+    @property
+    def hitkill(self) -> bool:
+        # na dungeon os chefes têm muita vida: nunca troca de alvo no meio da luta
+        return self.cfg.combat.mode == "hitkill" and not self.dungeon
+
     # ================================================================ infra
+    # ================================================================ configuração ao vivo
+    RESTART_SECTIONS = {"window": "janela/captura", "input": "método de envio de teclas",
+                        "hotkeys": "atalhos do macro"}
+
+    def request_config(self, cfg) -> None:
+        """Pede para aplicar uma configuração nova. É aplicada pela própria thread do farm,
+        no início do próximo passo (sem condição de corrida)."""
+        self._pending_cfg = cfg
+
+    def _apply_pending_config(self) -> None:
+        cfg = getattr(self, "_pending_cfg", None)
+        if cfg is None:
+            return
+        self._pending_cfg = None
+        from .config import to_plain
+        from .vision.bars import BarReader
+        old = self.cfg
+        restart = [lbl for sec, lbl in self.RESTART_SECTIONS.items()
+                   if to_plain(old.get(sec)) != to_plain(cfg.get(sec))]
+        self.cfg = cfg
+        self.keys = {k: str(v).upper() for k, v in cfg["keys"].items()}
+        self.detector = MonsterDetector(cfg.monster_detection)
+        self.tracker.max_match_dist_frac = cfg.tracker.max_match_dist_frac
+        self.tracker.min_hits, self.tracker.max_missed = cfg.tracker.min_hits, cfg.tracker.max_missed
+        self.validator = TargetValidator(cfg.target_panel, cfg.target_profiles)
+        self.hp.cfg = cfg.hp
+        self.hp.reader = BarReader(cfg.bars.digimon_hp)
+        self.motion.roi = cfg.motion.roi
+        self.estimator.cfg = cfg.navigation
+        self.planner.cfg = cfg.navigation
+        self.planner.order = self.planner._build_order()
+        self.captcha_detector = CaptchaDetector(cfg.captcha)
+        oc = cfg.captcha.ocr
+        if (oc.get("charset", ""), oc.get("upscale", 3.0), bool(oc.get("beta"))) != \
+                (self.ocr.charset, self.ocr.upscale, self.ocr.beta):
+            self.ocr = OcrEngine(oc.get("charset", ""), oc.get("upscale", 3.0), beta=bool(oc.get("beta", False)))
+        # itens: preserva recarga/verificação de regras que continuam iguais (mesma barra e atalho)
+        old_items = self.items
+        self.items = ItemManager(cfg["items"], cfg.bars, self.inp, self.wait,
+                                 cfg.input.get("key_press_duration_s", 0.05))
+        self.items.last_global = old_items.last_global
+        prev = {(r.get("bar"), str(r.get("key")).upper()): st for r, st in zip(old_items.rules, old_items.states)}
+        for i, r in enumerate(self.items.rules):
+            st = prev.get((r.get("bar"), str(r.get("key")).upper()))
+            if st is not None:
+                st.disabled = False  # regra editada/salva de novo: volta a valer
+                st.ineffective = 0
+                self.items.states[i] = st
+        # habilidades: preserva a recarga em andamento de quem tem o mesmo atalho
+        old_sk = self.skills
+        ready = {str(s.get("key")).upper(): old_sk.ready_at[i] for i, s in enumerate(old_sk.skills)
+                 if i in old_sk.ready_at}
+        self.skills = SkillManager(cfg.combat.get("skills"), self.keys["attack"])
+        self.skills.last_skill_t = old_sk.last_skill_t
+        for i, s in enumerate(self.skills.skills):
+            if str(s.get("key")).upper() in ready:
+                self.skills.ready_at[i] = ready[str(s.get("key")).upper()]
+        last = dict(self.buffs.last)
+        self.buffs = BuffManager(cfg.get("buffs"), self.inp, self.wait, self.clock.now, self._grab_plain,
+                                 cfg.input.get("key_press_duration_s", 0.05))
+        self.buffs.last.update(last)
+        self.stats["config_reloads"] = self.stats.get("config_reloads", 0) + 1
+        rules = ", ".join(f"{r.get('name')}: {r.get('key')} abaixo de {float(r.get('below_pct', 0)):g}%"
+                          for r in self.items.rules if r.get("enabled")) or "nenhum item ativo"
+        log.info("configuração aplicada ao macro em execução (itens: %s)", rules)
+        if restart:
+            log.warning("estas mudanças só valem depois de Parar e Iniciar de novo: %s", ", ".join(restart))
+
+    # ================================================================ buffs
+    BUFF_SAFE = ("SEARCHING_TARGET", "SELECTING_TARGET", "ATTACKING", "PATROLLING", "CHECKING_HP")
+
+    def _grab_plain(self):
+        try:
+            f = validate_frame(self.source.grab(), self.cfg.window.get("black_frame_threshold", 6.0))
+            self.last_frame = f
+            return f
+        except CaptureError:
+            return None
+
+    def _maybe_buffs(self) -> bool:
+        """Renova os buffs na hora certa, só em momentos seguros (nunca com CAPTCHA, pausa ou carregando)."""
+        if self.state.value not in self.BUFF_SAFE or not self.buffs.cfg.get("enabled"):
+            return False
+        now = self.clock.now()
+        if now - self.last_buff_check < float(self.buffs.cfg.get("check_every_s", 5.0)):
+            return False
+        self.last_buff_check = now
+        if not self.buffs.due(now):
+            return False
+        if not self.buffs.finder().ready:
+            if not getattr(self, "_buff_warned", False):
+                self._buff_warned = True
+                log.warning("buffs: imagem do aviso 'Same Buff is already effected' não encontrada (%s) — "
+                            "buffs desligados (sem ela o Enter abriria o chat). Capture-a na aba Buffs",
+                            self.buffs.cfg.get("confirm_template"))
+            return False
+        n = self.buffs.run_due()
+        self.stats["buffs_used"] = self.buffs.used
+        self.stats["buffs_renewed"] = self.buffs.confirmed
+        if n:
+            log.info("buffs: próxima renovação — %s", self.buffs.summary())
+        return n > 0
+
     def _patrol_allowed(self) -> tuple[bool, str]:
         nav = self.cfg.navigation
         if not nav.get("enabled", True):
@@ -342,13 +485,15 @@ class FarmBot:
         log.warning("CAPTCHA DETECTADO — farm interrompido, teclas liberadas. %s", m.detail)
         if self.cfg.captcha.get("save_images", True):
             try:
-                out = Path(self.cfg.logging.dir) / "captcha"
-                out.mkdir(parents=True, exist_ok=True)
+                out = session_dir("captcha", self.cfg.logging.dir)
                 stamp = time.strftime("%Y%m%d_%H%M%S")
-                for name, img in (("desafio", dialog), ("caracteres", chars)):
+                # o desafio inteiro vai em JPEG (só para conferir depois); os caracteres ficam em PNG,
+                # pequenos e sem perdas (é o que o OCR lê)
+                for name, img, ext, opts in (("desafio", dialog, "jpg", [cv2.IMWRITE_JPEG_QUALITY, 90]),
+                                             ("caracteres", chars, "png", [])):
                     if img is not None and img.size:
-                        p = out / f"{stamp}_{name}.png"
-                        cv2.imwrite(str(p), img)  # só o recorte do desafio, não a tela inteira
+                        p = out / f"{stamp}_{name}.{ext}"
+                        cv2.imwrite(str(p), img, opts)  # só o recorte do desafio, não a tela inteira
                         info.images.append(str(p))
                 log.info("imagens do desafio salvas: %s", ", ".join(info.images))
             except Exception as exc:
@@ -429,7 +574,8 @@ class FarmBot:
         self.clock.sleep(0.25)
 
     def _use_items(self, frame: np.ndarray) -> None:
-        if self.state in (State.PAUSED, State.ERROR, State.STOPPED, State.INITIALIZING):
+        if self.state in (State.PAUSED, State.ERROR, State.STOPPED, State.INITIALIZING,
+                          State.DUNGEON_REENTER, State.DUNGEON_LOADING):
             return
         used = self.items.check(frame, self.clock.now())
         self.stats["items_used"] += len(used)
@@ -451,14 +597,23 @@ class FarmBot:
         if now - self.last_debug_save < lc.get("debug_frame_every_s", 5.0):
             return
         self.last_debug_save = now
-        out = Path(lc.dir) / "frames"
-        out.mkdir(parents=True, exist_ok=True)
+        limit = int(lc.get("max_debug_frames", 300) or 0)
+        if limit and self.debug_saved >= limit:
+            if self.debug_saved == limit:
+                log.info("capturas anotadas: limite de %d nesta sessão atingido — parei de salvar", limit)
+                self.debug_saved += 1
+            return
+        out = session_dir("frames", lc.dir)
         img = annotate(frame, self.cfg, self.last_tracks, state=self.state.value)
-        cv2.imwrite(str(out / f"{time.strftime('%Y%m%d_%H%M%S')}_{self.state.value}.png"), img)
+        # JPEG: ~10x menor que PNG e suficiente para conferir o que aconteceu
+        cv2.imwrite(str(out / f"{time.strftime('%Y%m%d_%H%M%S')}_{self.debug_saved:04d}_{self.state.value}.jpg"), img,
+                    [cv2.IMWRITE_JPEG_QUALITY, int(lc.get("debug_jpeg_quality", 80))])
+        self.debug_saved += 1
 
     # ================================================================ laço
     def step(self) -> None:
         """Executa um estado (um 'tick')."""
+        self._apply_pending_config()
         if self.control.stopped:
             self.transition(State.STOPPED, "parada solicitada")
             return
@@ -485,6 +640,8 @@ class FarmBot:
                 self.unanswered_tabs = 0
                 self.transition(State.SEARCHING_TARGET, "jogo voltou ao primeiro plano — retomando")
                 return
+        if self._maybe_buffs():
+            return
         try:
             self._handlers[self.state]()
         except CaptchaDetected:
@@ -542,6 +699,14 @@ class FarmBot:
             raise FatalCaptureError(f"resolução da captura {w}x{h} abaixo do mínimo configurado")
         self.origin_frame = frame.copy()
         self.last_activity_t = self.clock.now()
+        self.dg_run_start_t = self.clock.now()
+        self.dg_idle_since = self.clock.now()
+        if self.dungeon:
+            dg = self.cfg.dungeon
+            log.info("modo DUNGEON: %d chefe(s) por entrada, Re-Enter por %s%s", int(dg.bosses),
+                     "imagem do botão" if dg.reenter.get("method") != "posicao" else "posição fixa",
+                     "" if dg.reenter.get("method") == "posicao" or self._reenter_finder().ready
+                     else " — ATENÇÃO: imagem do botão Re-Enter ainda não cadastrada")
         self.estimator.reset_origin()
         self.motion.reset()
         self.tracker.reset()
@@ -552,6 +717,8 @@ class FarmBot:
         self.transition(State.SEARCHING_TARGET, "janela e captura validadas")
 
     def _st_searching(self) -> None:
+        if self.dungeon:
+            return self._st_dungeon_search()
         frame = self.grab()
         self.hp.read(frame, self.clock.now())
         tracks = self.observe(frame)
@@ -589,7 +756,7 @@ class FarmBot:
 
     def _st_selecting(self) -> None:
         t = self.cfg.timing
-        hitkill = self.cfg.combat.mode == "hitkill"
+        hitkill = self.hitkill
         hk = self.cfg.combat.hitkill
         attempts = max(1, int(self.select_attempts)) + (int(hk.get("extra_tab_attempts", 3)) if hitkill else 0)
         for i in range(1, attempts + 1):
@@ -631,8 +798,14 @@ class FarmBot:
                              ts.hp_fraction * 100, ts2.hp_fraction * 100)
                     continue
                 ts = ts2  # ferido mas não morrendo: ataca normalmente
-            if ts.valid:
+            accept = ts.valid or (self.dungeon and ts.present and
+                                  ts.confidence >= float(self.cfg.dungeon.get("accept_min_conf", 0.3)))
+            if accept:
                 self.avoid_target_hp = None
+                self.dg_walk_steps = 0
+                self.dg_doubt_frames = 0
+                self.last_valid_t = self.clock.now()
+                self.dg_tabbed = False
                 self.last_activity_t = self.clock.now()
                 if self.waiting_respawn:
                     self.waiting_respawn = False
@@ -645,6 +818,7 @@ class FarmBot:
                 self.combat_start_t = self.clock.now()
                 self.target_lost_frames = 0
                 self.last_target_hp = ts.hp_fraction
+                self.last_target_conf = ts.confidence
                 self.last_attack_t = -1e9
                 self.hp.reset_baseline()
                 self.stats["combats"] += 1
@@ -656,7 +830,7 @@ class FarmBot:
         self.transition(self.select_fail_state, f"nenhum alvo válido após {attempts} TAB(s)")
 
     def _st_attacking(self) -> None:
-        if self.cfg.combat.mode == "hitkill" and self.target_validated:
+        if self.hitkill and self.target_validated:
             return self._attack_hitkill()
         t = self.cfg.timing
         if not self.target_validated:
@@ -675,12 +849,25 @@ class FarmBot:
         frame = self.grab()
         now = self.clock.now()
         self.hp.read(frame, now)
+        self._verify_skills(frame, now)
         ts = self.validator.read(frame)
+        if self.dungeon and self._dungeon_combat_checks(frame, now):
+            return
         if ts.valid:
             self.target_lost_frames = 0
+            self.dg_doubt_frames = 0
+            self.last_valid_t = now
             self.last_target_hp = ts.hp_fraction
+            self.last_target_conf = ts.confidence
+        elif ts.present and self.dungeon and self.dg_doubt_frames < int(self.cfg.dungeon.get("doubt_frames", 30)):
+            # painel do chefe na tela, mas a leitura deste quadro é duvidosa (efeito, número de dano, ícone
+            # por cima da barra): continua no mesmo chefe. Apertar TAB aqui troca de alvo no DMO.
+            self.target_lost_frames = 0
+            self.dg_doubt_frames += 1
+            self.last_target_conf = ts.confidence
         elif ts.present and not ts.valid:
             self.target_validated = False
+            self.dg_doubt_frames = 0
             self.select_attempts = self.cfg.targeting.max_tab_attempts
             self.select_fail_state = State.SEARCHING_TARGET
             self.transition(State.SELECTING_TARGET, f"alvo deixou de ser válido: {ts.reason}")
@@ -691,17 +878,19 @@ class FarmBot:
                 self.target_validated = False
                 self.stats["combats_ended"] += 1
                 self._kill(now)
+                self._dungeon_target_gone(now)
                 self.tracker.reset()
                 dur = now - self.combat_start_t
                 self.transition(State.SEARCHING_TARGET,
                                 f"combate encerrado: alvo sumiu por {self.target_lost_frames} capturas "
                                 f"(último HP do alvo {self.last_target_hp * 100:.0f}%, duração {dur:.1f}s)")
                 return
-        if now - self.combat_start_t > t.combat_timeout_s:
+        timeout = float(self.cfg.dungeon.boss_timeout_s) if self.dungeon else t.combat_timeout_s
+        if now - self.combat_start_t > timeout:
             self.target_validated = False
             self.select_attempts = self.cfg.targeting.max_tab_attempts
-            self.select_fail_state = State.PATROLLING
-            self.transition(State.SELECTING_TARGET, f"combate excedeu {t.combat_timeout_s:.0f}s — trocando de alvo")
+            self.select_fail_state = State.SEARCHING_TARGET if self.dungeon else State.PATROLLING
+            self.transition(State.SELECTING_TARGET, f"combate excedeu {timeout:.0f}s — procurando o alvo de novo")
             return
         if now - self.last_hp_check_t >= t.hp_check_interval_s:
             self.transition(State.CHECKING_HP, "verificação periódica de HP", quiet=True)
@@ -721,13 +910,23 @@ class FarmBot:
             if self.skills.needs_ds():
                 r = self.items.readers["ds"].read(self.last_frame)
                 ds = r.pct if r.ok else None
-            if self.skills.needs_count():
+            if self.skills.needs_count() and not self.dungeon:
                 near = self._near_monsters(self.last_frame)
-        choice = self.skills.choose(now, ds, near, allow_basic=allow_basic)
+        # na dungeon o alvo é um chefe: habilidades em área valem sempre (não há "monstros perto")
+        if self.dungeon and not self._target_stable(now):
+            # alvo recém-selecionado ou painel duvidoso: só o ataque básico (habilidade cara não é gasta
+            # num alvo que some 0,3 s depois)
+            if not allow_basic:
+                return False
+            self.inp.tap(self.keys["attack"], self.wait, self.cfg.input.get("key_press_duration_s", 0.05))
+            self.stats["attacks"] += 1
+            return True
+        choice = self.skills.choose(now, ds, None if self.dungeon else near, allow_basic=allow_basic,
+                                    ignore_area=self.dungeon)
         if choice is None:
             return False
         self.inp.tap(choice.key, self.wait, self.cfg.input.get("key_press_duration_s", 0.05))
-        self.skills.used(choice, self.clock.now())
+        self.skills.used(choice, self.clock.now(), ds)
         if choice.is_skill:
             self.stats["skills_used"] += 1
             log.info("habilidade '%s' (%s) — %s", choice.name, choice.key, choice.reason)
@@ -735,6 +934,22 @@ class FarmBot:
             self.stats["attacks"] += 1
             log.debug("ataque básico (%s)", choice.key)
         return True
+
+    def _target_stable(self, now: float) -> bool:
+        dg = self.cfg.dungeon
+        return (now - self.combat_start_t >= float(dg.get("skill_after_s", 0.5))
+                and now - self.last_valid_t <= float(dg.get("skill_valid_within_s", 1.5)))
+
+    def _verify_skills(self, frame: np.ndarray, now: float) -> None:
+        if not self.skills.pending:
+            return
+        r = self.items.readers["ds"].read(frame)
+        recent = any(rule.get("bar") == "ds" and now - st.last_use < 3.0
+                     for rule, st in zip(self.items.rules, self.items.states))
+        before = self.skills.not_fired
+        self.skills.verify(now, r.pct if r.ok else None, recent)
+        self.stats["skills_not_fired"] = self.skills.not_fired
+        self.stats["skills_used"] -= self.skills.not_fired - before
 
     def _kill(self, now: float) -> None:
         self.kill_times.append(now)
@@ -760,6 +975,7 @@ class FarmBot:
         frame = self.grab()
         now = self.clock.now()
         self.hp.read(frame, now)
+        self._verify_skills(frame, now)
         ts = self.validator.read(frame)
         if not ts.present:
             self.target_lost_frames += 1
@@ -811,6 +1027,10 @@ class FarmBot:
         log.debug("HP bruto=%.1f%% suavizado=%.1f%% conf=%.2f queda=%.1f → %s",
                   last.raw_pct if last else -1, ev.smoothed_pct, last.confidence if last else 0, ev.drop_pct, ev.event)
         hc = self.cfg.hp
+        if self.dungeon and (ev.event == "drop" or (ev.event == "low" and hc.on_low == "switch_target")):
+            # trocar de alvo não faz sentido contra um chefe: os itens de HP cuidam disso
+            self.transition(State.ATTACKING, f"dungeon: {ev.event} de HP ignorado ({ev.detail})", quiet=True)
+            return
         if ev.event == "low" and hc.on_low != "ignore":
             if hc.on_low == "pause":
                 self.control.pause(f"HP baixo: {ev.detail}")
@@ -895,6 +1115,286 @@ class FarmBot:
         self.select_fail_state = State.PATROLLING
         self.transition(State.SELECTING_TARGET,
                         f"tentativa de TAB após passo ({len(tracks)} candidato(s) visível(is))")
+
+    # ================================================================ dungeon
+    def _dungeon_target_gone(self, now: float) -> None:
+        """O chefe selecionado sumiu/morreu. Conta como vencido se a barra estava baixa."""
+        if not self.dungeon:
+            return
+        dg = self.cfg.dungeon
+        hp = self.last_target_hp * 100
+        if hp > float(dg.kill_max_hp_pct):
+            log.info("dungeon: o alvo saiu da seleção com %.0f%% de HP — não conta como chefe vencido", hp)
+            return
+        if now - self.dg_last_kill_t < 2.0:
+            return
+        self.dg_kills += 1
+        self.dg_last_kill_t = now
+        self.stats["dungeon_bosses"] += 1
+        log.info("dungeon: chefe %d/%d vencido (%.0fs desde a entrada)", self.dg_kills, int(dg.bosses),
+                 now - self.dg_run_start_t)
+
+    def _reenter_finder(self) -> ButtonFinder:
+        r = self.cfg.dungeon.reenter
+        key = (r.get("template"), float(r.get("threshold", 0.8)), float(r.get("scale_min", 0.8)),
+               float(r.get("scale_max", 1.25)))
+        p = Path(str(key[0]))
+        mtime = p.stat().st_mtime if p.is_file() else None
+        if self._dg_finder is None or self._dg_finder_key != (key, mtime):
+            self._dg_finder = ButtonFinder.from_file(*key)
+            self._dg_finder_key = (key, mtime)
+            self._seed_finder()
+        return self._dg_finder
+
+    def _seed_finder(self) -> None:
+        """Começa a busca rápida na posição salva do botão (o centro da captura)."""
+        from .vision.button import ButtonMatch
+        f = self._dg_finder
+        if not f.ready or self.last_frame is None:
+            return
+        H, W = self.last_frame.shape[:2]
+        h, w = f.template.shape[:2]
+        cx, cy = (float(v) for v in self.cfg.dungeon.reenter.pos)
+        x, y = int(cx * W - w / 2), int(cy * H - h / 2)
+        f.last = ButtonMatch(False, 0.0, (x + w // 2, y + h // 2), (x, y, w, h), 1.0, "posição salva")
+
+    def _reenter_point(self, frame: np.ndarray, quiet: bool = False) -> tuple[int, int] | None:
+        """Botão Re-Enter na tela? Devolve onde clicar (no botão, ou na posição fixa se o método for
+        'posicao'), ou None. A imagem do botão é usada para DETECTAR em qualquer método."""
+        r = self.cfg.dungeon.reenter
+        f = self._reenter_finder()
+        if not f.ready:
+            return None
+        m = f.find_fast(frame)
+        if m.found:
+            if not quiet:
+                log.info("dungeon: botão Re-Enter encontrado em %s (%s)", m.center, m.detail)
+            return self._fixed_point(frame) if r.get("method") == "posicao" else m.center
+        return None
+
+    def _click_mode(self) -> str:
+        """Cursor real ou mensagem. Em 'auto' alterna a cada tentativa (o DMO costuma ler o cursor real)."""
+        mode = self.cfg.dungeon.reenter.get("click_mode", "auto")
+        if mode != "auto":
+            return mode
+        if not self.inp.game_has_focus():
+            return "mensagem"
+        good = getattr(self, "dg_good_mode", None)
+        order = [good, "mensagem" if good == "cursor" else "cursor"] if good else ["cursor", "mensagem"]
+        return order[self.dg_clicks % 2]
+
+    def _fixed_point(self, frame: np.ndarray) -> tuple[int, int]:
+        x, y = self.cfg.dungeon.reenter.pos
+        return int(float(x) * frame.shape[1]), int(float(y) * frame.shape[0])
+
+    def _engage_present_target(self, ts, why: str) -> None:
+        """Já há um chefe selecionado na tela: entra em combate sem apertar TAB (o TAB trocaria de alvo)."""
+        now = self.clock.now()
+        self.target_validated = True
+        self.combat_start_t = now
+        self.last_valid_t = now
+        self.target_lost_frames = 0
+        self.dg_doubt_frames = 0
+        self.dg_walk_steps = 0
+        self.dg_tabbed = False
+        self.last_target_hp = ts.hp_fraction
+        self.last_target_conf = ts.confidence
+        self.last_attack_t = -1e9
+        self.last_activity_t = now
+        self.hp.reset_baseline()
+        self.stats["combats"] += 1
+        self.transition(State.ATTACKING, why)
+
+    def _dungeon_button(self, frame: np.ndarray, now: float, every: float, fast_only: bool = False) -> bool:
+        """Procura o Re-Enter a cada `every` s. Se achar, vai clicar. A busca rápida (<1 ms) olha onde o
+        botão apareceu da última vez; a completa (~50 ms) só fora do combate."""
+        if now - self.dg_last_btn_check < every:
+            return False
+        self.dg_last_btn_check = now
+        f = self._reenter_finder()
+        if not f.ready:
+            return False
+        m = f.find_local(frame) if fast_only else f.find_fast(frame)
+        if m is None or not m.found:
+            return False
+        log.info("dungeon: botão Re-Enter encontrado em %s (%s)", m.center, m.detail)
+        self.dg_btn = self._fixed_point(frame) if self.cfg.dungeon.reenter.get("method") == "posicao" else m.center
+        self.dg_clicks = 0
+        self.target_validated = False
+        self.transition(State.DUNGEON_REENTER, "dungeon concluída: botão Re-Enter na tela")
+        return True
+
+    def _dungeon_combat_checks(self, frame: np.ndarray, now: float) -> bool:
+        """Durante a luta: o Re-Enter apareceu? (busca rápida, barata o bastante para todo quadro)."""
+        self.dg_idle_since = now
+        return self._dungeon_button(frame, now, float(self.cfg.dungeon.reenter.get("check_combat_every_s", 0.5)),
+                                    fast_only=True)
+
+    def _st_dungeon_search(self) -> None:
+        """Procura o próximo chefe até o botão Re-Enter aparecer. O fim da dungeon é decidido SÓ pelo
+        botão (a contagem de chefes é informativa e só guia quando andar)."""
+        dg = self.cfg.dungeon
+        r = dg.reenter
+        frame = self.grab()
+        now = self.clock.now()
+        self.hp.read(frame, now)
+        if self._dungeon_button(frame, now, float(r.get("check_every_s", 0.5))):
+            return
+        has_img = self._reenter_finder().ready
+        bosses = int(dg.bosses)
+        done = self.dg_kills >= bosses
+        # sem imagem do botão: único jeito é a contagem + posição fixa
+        if done and not has_img and r.get("method") == "posicao" and \
+                now - self.dg_last_kill_t >= float(r.get("wait_after_last_s", 7.0)):
+            self.dg_btn = self._fixed_point(frame)
+            self.dg_clicks = 0
+            self.transition(State.DUNGEON_REENTER, f"{bosses} chefes vencidos — clicando na posição fixa do Re-Enter")
+            return
+        # chefe já selecionado (ex.: o TAB anterior pegou, ou o jogo mantém a seleção): luta sem novo TAB
+        ts = self.validator.read(frame)
+        if ts.present and (ts.valid or ts.confidence >= float(dg.get("accept_min_conf", 0.3))):
+            self._engage_present_target(ts, "dungeon: chefe já selecionado na tela")
+            return
+        # parado sem chefe e sem botão por muito tempo: aí sim pausa e avisa
+        idle = now - self.dg_idle_since
+        if idle >= float(dg.get("idle_pause_s", 180.0)):
+            reason = (f"dungeon: {idle:.0f}s sem chefe e sem o botão Re-Enter. Confira se a dungeon acabou "
+                      f"(tempo esgotado, Digimon caído) e retome")
+            log.warning(reason)
+            self.dg_idle_since = now
+            self.control.pause(reason)
+            self.transition(State.PAUSED, reason)
+            return
+        since_kill = now - self.dg_last_kill_t
+        if done:
+            # provavelmente acabou: o resultado aparece 5–9 s depois. Só TAB de verificação, sem andar,
+            # até wait_result_s; depois volta a procurar normalmente (a contagem pode ter errado)
+            may_walk = since_kill >= float(r.get("wait_result_s", 25.0))
+        else:
+            may_walk = self.dg_kills == 0 or since_kill >= float(dg.next_boss_wait_s)
+        if self.dg_walk_steps >= int(dg.max_walk_steps):
+            may_walk = False   # já andou o máximo: fica no lugar fazendo TAB (sem pausar)
+        if not self.dg_tabbed or not may_walk:
+            if now - self.last_probe_t < float(dg.probe_s) and (self.dg_tabbed or not may_walk):
+                self.wait(self.cfg.timing.loop_interval_s)
+                return
+            self.last_probe_t = now
+            self.dg_tabbed = True
+            self.select_attempts = max(1, int(dg.tabs_per_try))
+            self.select_fail_state = State.SEARCHING_TARGET
+            self.transition(State.SELECTING_TARGET,
+                            f"dungeon: procurando o chefe {min(self.dg_kills + 1, bosses)}/{bosses}", quiet=True)
+            return
+        self.dg_tabbed = False
+        key = self.keys["forward"]
+        self.dg_walk_steps += 1
+        self.stats["dungeon_walk_steps"] += 1
+        log.info("dungeon: chefe fora do alcance do TAB — andando para frente (%s) por %.1fs (passo %d/%d)",
+                 key, float(dg.walk_step_s), self.dg_walk_steps, int(dg.max_walk_steps))
+        self.inp.key_down(key)
+        try:
+            self.wait(float(dg.walk_step_s))
+        finally:
+            self.inp.key_up(key)
+        self.wait(0.15)
+
+    def _st_dungeon_reenter(self) -> None:
+        dg = self.cfg.dungeon
+        r = dg.reenter
+        if self.dg_runs + 1 >= int(dg.max_runs or 0) > 0:
+            self.dg_runs += 1
+            self.stats["dungeon_runs"] += 1
+            self.control.stop()
+            self.transition(State.STOPPED, f"dungeon: {self.dg_runs} entrada(s) concluída(s) — limite atingido")
+            return
+        if self.dg_clicks >= int(r.get("click_retries", 3)):
+            reason = (f"dungeon: cliquei {self.dg_clicks}x em Re-Enter e o jogo não começou a carregar. "
+                      f"Teste o clique na aba Dungeon (o método de envio pode não aceitar cliques)")
+            log.warning(reason)
+            self.control.pause(reason)
+            self.transition(State.PAUSED, reason)
+            return
+        self.inp.release_all()
+        x, y = self.dg_btn
+        mode = self._click_mode()
+        self.dg_clicks += 1
+        self.stats["dungeon_clicks"] += 1
+        log.info("dungeon: clicando em Re-Enter em (%d, %d) por %s — tentativa %d/%d", x, y,
+                 "cursor do mouse" if mode == "cursor" else "mensagem para a janela", self.dg_clicks,
+                 int(r.get("click_retries", 3)))
+        try:
+            self.inp.click(x, y, mode)
+        except InputError as exc:
+            log.warning("dungeon: clique por %s falhou: %s", mode, exc)
+        self.dg_click_mode = mode
+        self._dg_mode_logged = False
+        self.dg_load_phase = "aguardando"
+        self.dg_load_start = self.clock.now()
+        self.transition(State.DUNGEON_LOADING, "aguardando o carregamento da dungeon")
+
+    def _st_dungeon_loading(self) -> None:
+        """Sem teclas: espera a tela de carregamento aparecer e sumir (HUD do Digimon de volta)."""
+        dg = self.cfg.dungeon
+        now = self.clock.now()
+        try:
+            frame = validate_frame(self.source.grab(), self.cfg.window.get("black_frame_threshold", 6.0))
+            self.last_frame = frame
+            hud = self.hp.reader.read(frame).ok
+        except CaptureError:
+            frame, hud = None, False     # tela preta na transição: conta como carregando
+        el = now - self.dg_load_start
+        if self.dg_load_phase == "aguardando":
+            if not hud:
+                self.dg_load_phase = "carregando"
+                log.info("dungeon: carregando…")
+            elif el >= 1.2:
+                by_image = self._reenter_finder().ready
+                still = by_image and frame is not None and self._reenter_point(frame, quiet=True) is not None
+                if still or (not by_image and el >= 4.0):
+                    log.info("dungeon: o clique por %s não fez efeito — tentando de novo",
+                             getattr(self, "dg_click_mode", "?"))
+                    self.dg_btn = (self._reenter_point(frame, quiet=True) if still else None) or self.dg_btn
+                    self.transition(State.DUNGEON_REENTER, "o botão continua na tela — clicando de novo")
+                    return
+                if by_image and el >= 4.0:
+                    log.info("dungeon: o botão sumiu sem tela de carregamento visível — seguindo")
+                    self.dg_load_phase = "pronto"
+        if self.dg_load_phase == "carregando" and getattr(self, "dg_click_mode", None) and \
+                not getattr(self, "_dg_mode_logged", False):
+            self._dg_mode_logged = True
+            self.dg_good_mode = self.dg_click_mode
+            log.info("dungeon: o jogo aceitou o clique por %s (fica como primeira opção)",
+                     "cursor do mouse" if self.dg_click_mode == "cursor" else "mensagem para a janela")
+        if self.dg_load_phase == "carregando" and hud:
+            self.dg_load_phase = "pronto"
+        if self.dg_load_phase == "pronto":
+            self.wait(float(dg.settle_s))
+            self.dg_runs += 1
+            self.stats["dungeon_runs"] += 1
+            if self.dg_run_start_t > 0:
+                self.dg_run_times.append(now - self.dg_run_start_t)
+            self.dg_kills = 0
+            self.dg_walk_steps = 0
+            self.dg_tabbed = False
+            self.dg_last_kill_t = -1e9
+            self.dg_run_start_t = self.clock.now()
+            self.dg_idle_since = self.clock.now()
+            self.target_validated = False
+            self.motion.reset()
+            self.tracker.reset()
+            self.hp.reset_baseline()
+            avg = (sum(self.dg_run_times) / len(self.dg_run_times)) if self.dg_run_times else 0
+            log.info("dungeon: entrada %d iniciada%s", self.dg_runs + 1,
+                     f" (média {avg:.0f}s por dungeon)" if avg else "")
+            self.transition(State.SEARCHING_TARGET, "dungeon carregada — procurando o primeiro chefe")
+            return
+        if el > float(dg.loading_timeout_s):
+            reason = f"dungeon: o carregamento passou de {float(dg.loading_timeout_s):.0f}s"
+            log.warning(reason)
+            self.control.pause(reason)
+            self.transition(State.PAUSED, reason)
+            return
+        self.wait(0.25)
 
     def _st_paused(self) -> None:
         # espera passiva: não envia nenhuma tecla

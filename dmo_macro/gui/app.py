@@ -16,6 +16,8 @@ from ..input_backend import BACKENDS
 from ..farm import State
 from ..logging_setup import setup_logging
 from .captcha_ui import CaptchaAlert, CaptchaTab, alert_sound
+from .buffs_ui import BuffsTab
+from .dungeon_ui import DungeonTab
 from .picker import RegionPicker
 from .services import (STATE_LABELS, FarmRunner, GameLink, QueueLogHandler, analyze_bar, analyze_monsters,
                        analyze_profile, analyze_target)
@@ -43,7 +45,7 @@ class App:
         self.log_q: queue.Queue = queue.Queue()
         self._setup_logging()
 
-        root.title("Macro DMO — Etapa 1 (farm, HP/DS e itens)" + ("  [SIMULADOR]" if self.link.simulate else ""))
+        root.title("Macro DMO — farm, dungeon, HP/DS e CAPTCHA" + ("  [SIMULADOR]" if self.link.simulate else ""))
         sh = root.winfo_screenheight()
         root.geometry(f"920x{max(700, min(1000, sh - 90))}+40+10")
         root.minsize(820, 640)
@@ -76,6 +78,7 @@ class App:
         self._tab_target(farm)
         self._tab_monsters(farm)
         self._tab_patrol(farm)
+        self.dungeon_tab = DungeonTab(self, self.frame_tab(self.nb, "Dungeon"))
         self._tab_captcha()
         self._tab_timing()
         for n in notes:
@@ -88,7 +91,8 @@ class App:
 
     # ================================================================ utilidades
     def _setup_logging(self):
-        setup_logging(self.cfg.logging.level, self.cfg.logging.dir, console=False)
+        # o arquivo de registro só nasce ao clicar em Iniciar (uma sessão por Iniciar → Parar)
+        setup_logging(self.cfg.logging.level, self.cfg.logging.dir, console=False, to_file=False)
         logger = logging.getLogger("dmo")
         self.qh = QueueLogHandler(self.log_q)
         self.qh.setLevel(logging.INFO)
@@ -297,6 +301,8 @@ class App:
         f = self.frame_tab(sub, "Itens")
         self._items_ui(f)
 
+        self.buffs_tab = BuffsTab(self, self.frame_tab(sub, "Buffs"))
+
         f = self.frame_tab(sub, "Regras de HP em combate")
         r = self.lf(f, "Quando o HP do Digimon cair durante o combate")
         self.num(r, 0, "HP mínimo (%):", self.sec("hp"), "min_hp_pct", 0, 100, 1)
@@ -485,6 +491,11 @@ class App:
         spin(form, self.skill_binder.var(sel, "min_monsters", int, 1), 1, 50, 1, 5, fmt="%.0f")
         row_label(form, "DS mínimo para usar (%):", 6)
         spin(form, self.skill_binder.var(sel, "min_ds_pct", float, 0.0), 0, 100, 1, 6)
+        ttk.Label(form, text="Com DS mínimo > 0 o macro confere se a habilidade saiu: se o DS não cair ~1 s depois "
+                             "(o jogo ignorou a tecla), a recarga é cancelada e ela é usada de novo na hora. "
+                             "Deixe 0 em habilidades que não gastam DS do Digimon (ex.: do Tamer).",
+                  style="Muted.TLabel", wraplength=420, justify="left").grid(row=7, column=0, columnspan=2,
+                                                                             sticky="w", padx=8, pady=4)
         self.skills_status = ttk.Label(t, text="", style="Muted.TLabel", wraplength=800)
         self.skills_status.pack(anchor="w", padx=10)
         self.refresh_skills()
@@ -506,6 +517,17 @@ class App:
                 f"sim, ≥{int(s.get('min_monsters', 1))} monstros" if s.get("area") else "não",
                 f"{float(s.get('min_ds_pct', 0)):g}%")
 
+    def _skills_warning(self):
+        low = [s.get("name", s.get("key")) for s in self._skill_list()
+               if s.get("enabled") and float(s.get("cooldown_s", 0)) < 1.0]
+        if low and hasattr(self, "skills_status"):
+            self.skills_status.configure(
+                text=f"⚠ Recarga abaixo de 1 s em: {', '.join(low)}. O macro aperta a tecla a cada intervalo e o jogo "
+                     f"ignora enquanto ela recarrega. Informe a recarga real (o número que aparece no ícone da barra "
+                     f"de atalhos ao usar).", style="Bad.TLabel")
+        elif hasattr(self, "skills_status"):
+            self.skills_status.configure(text="", style="Muted.TLabel")
+
     def refresh_skills(self, select: int | None = None):
         tv = self.skills_tv
         keep = select if select is not None else (int(tv.selection()[0]) if tv.selection() else None)
@@ -515,6 +537,7 @@ class App:
         if keep is not None and 0 <= keep < len(self._skill_list()):
             tv.selection_set(str(keep))
         self.skill_binder.reload()
+        self._skills_warning()
 
     def _skill_changed(self):
         self.mark_dirty()
@@ -522,6 +545,7 @@ class App:
         s = self._selected_skill()
         if sel and s is not None:
             self.skills_tv.item(sel[0], values=self._skill_row(s))
+        self._skills_warning()
 
     def add_skill(self):
         lst = self._skill_list()
@@ -791,7 +815,13 @@ class App:
         lg = self.lf(t, "Registro")
         self.choice(lg, 0, "Nível do log:", self.sec("logging"), "level",
                     [("INFO", "Normal"), ("DEBUG", "Detalhado (diagnóstico)")])
-        self.check(lg, 1, "Salvar capturas anotadas em logs/frames", self.sec("logging"), "save_debug_frames")
+        self.check(lg, 1, "Salvar capturas anotadas em logs/frames (por sessão, em JPEG)", self.sec("logging"),
+                   "save_debug_frames")
+        self.num(lg, 2, "Máximo de capturas por sessão (0 = sem limite):", self.sec("logging"), "max_debug_frames",
+                 0, 100000, 50, int)
+        ttk.Label(lg, text="Cada Iniciar → Parar é uma sessão (registro + capturas). Ao iniciar, o macro apaga "
+                           "as sessões antigas e mantém só a última e a penúltima.", style="Muted.TLabel",
+                  wraplength=700, justify="left").grid(row=3, column=0, columnspan=3, sticky="w", padx=8, pady=4)
 
     # ================================================================ controle
     def _controls(self):
@@ -851,6 +881,8 @@ class App:
         self.dirty = False
         self.dirty_lbl.configure(text="✔ salvo", style="Ok.TLabel")
         self.log(f"Configuração salva em {self.cfg_path}")
+        if self.runner.apply_config(self.cfg_path):
+            self.dirty_lbl.configure(text="✔ salvo e aplicado ao macro em execução", style="Ok.TLabel")
         return True
 
     def start(self):
@@ -918,12 +950,15 @@ class App:
                                             f"habilidades {self.runner.bot.stats['skills_used']}")
         if self.runner.bot is not None and hasattr(self, "skills_status"):
             used = self.runner.bot.skills.summary()
-            if used:
+            if used and "⚠" not in str(self.skills_status.cget("text")):
                 self.skills_status.configure(text="Nesta execução: " + ", ".join(f"{k}: {v}x" for k, v in used.items()))
         if self.runner.bot is not None and hasattr(self, "items_status"):
             self.items_status.configure(text="Itens nesta execução: " + ", ".join(
                 f"{k}: {v['usos']} uso(s){' (desativada)' if v['desativada'] else ''}"
                 for k, v in self.runner.bot.items.summary().items()))
+        if self.runner.bot is not None:
+            self.dungeon_tab.update_run(self.runner.bot)
+            self.buffs_tab.update_run(self.runner.bot)
         self._update_buttons()
         self.root.after(150, self._poll)
 

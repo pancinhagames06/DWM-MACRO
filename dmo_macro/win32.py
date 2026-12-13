@@ -100,6 +100,8 @@ if IS_WINDOWS:
     user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
     user32.GetAsyncKeyState.restype = ctypes.c_short
     user32.FlashWindowEx.argtypes = [ctypes.c_void_p]
+    user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
 
     gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
     gdi32.CreateCompatibleDC.restype = wintypes.HDC
@@ -336,6 +338,43 @@ def send_key(vk: int, down: bool) -> bool:
     inp = INPUT(type=INPUT_KEYBOARD)
     inp.u.ki = KEYBDINPUT(wVk=0, wScan=_scan(vk), dwFlags=flags, time=0, dwExtraInfo=0)
     return user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT)) == 1
+
+
+# ------------------------------------------------------------------ mouse
+WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON = 0x0200, 0x0201, 0x0202, 0x0001
+INPUT_MOUSE = 0
+MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP = 0x0002, 0x0004
+
+
+def post_click(hwnd: int, x: int, y: int, sync: bool = False, hold_s: float = 0.05) -> bool:
+    """Clique esquerdo por mensagens na posição (x, y) da área cliente. Não move o cursor real."""
+    import time as _t
+    _require_windows()
+    lp = (int(y) & 0xFFFF) << 16 | (int(x) & 0xFFFF)
+    ok = _deliver(hwnd, WM_MOUSEMOVE, 0, lp, sync)
+    ok = _deliver(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lp, sync) and ok
+    _t.sleep(hold_s)
+    ok = _deliver(hwnd, WM_LBUTTONUP, 0, lp, sync) and ok
+    return bool(ok)
+
+
+def send_click(hwnd: int, x: int, y: int, hold_s: float = 0.05) -> bool:
+    """Clique do sistema (SendInput) na posição da área cliente. O cursor volta para onde estava."""
+    import time as _t
+    _require_windows()
+    ox, oy = client_origin(hwnd)
+    old = wintypes.POINT()
+    user32.GetCursorPos(ctypes.byref(old))
+    user32.SetCursorPos(ox + int(x), oy + int(y))
+    _t.sleep(0.03)
+    ok = True
+    for flag in (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP):
+        inp = INPUT(type=INPUT_MOUSE)
+        inp.u.mi = MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=flag, time=0, dwExtraInfo=0)
+        ok = user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT)) == 1 and ok
+        _t.sleep(hold_s)
+    user32.SetCursorPos(old.x, old.y)
+    return ok
 
 
 def key_is_down(vk: int) -> bool:

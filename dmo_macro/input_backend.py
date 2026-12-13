@@ -89,6 +89,15 @@ class InputBackend(ABC):
             log.info("teclas liberadas: %s", ", ".join(names))
         return names
 
+    def click(self, x: int, y: int, mode: str = "mensagem") -> bool:
+        """Clique esquerdo na posição (x, y) em pixels da área cliente do jogo.
+        mode='mensagem': mensagens para a janela (não mexe no cursor);
+        mode='cursor'  : move o cursor real, clica e devolve o cursor (só com o jogo em primeiro plano)."""
+        raise InputError(f"{type(self).__name__} não envia cliques")
+
+    def game_has_focus(self) -> bool:
+        return True
+
     def _account(self, ok: bool, key: str, down: bool) -> None:
         if ok:
             self.sent_events += 1
@@ -124,6 +133,22 @@ class PostMessageInput(InputBackend):
         return win32.post_key(hwnd, win32.vk_code(key), down,
                               send_char=self.send_char and win32.is_char_key(key), alt_held=alt_held,
                               sync=self.sync)
+
+    def game_has_focus(self) -> bool:
+        hwnd = self._hwnd_getter()
+        return bool(hwnd) and win32.foreground_window() == hwnd
+
+    def click(self, x: int, y: int, mode: str = "mensagem") -> bool:
+        hwnd = self._hwnd_getter()
+        if not hwnd:
+            raise InputError("janela do jogo não disponível para o clique")
+        if mode == "cursor":
+            if win32.foreground_window() != hwnd:
+                raise InputError("clique com o cursor só com o jogo em primeiro plano")
+            return win32.send_click(hwnd, x, y)
+        if self.fake_activation:
+            win32.fake_activate(hwnd, self.sync)
+        return win32.post_click(hwnd, x, y, sync=self.sync)
 
 
 BACKENDS = {
@@ -165,13 +190,21 @@ class SendInputBackend(InputBackend):
             raise InputError("jogo não está em primeiro plano; tecla não enviada (backend sendinput)")
         return win32.send_key(win32.vk_code(key), down)
 
+    def click(self, x: int, y: int, mode: str = "cursor") -> bool:
+        if not self.game_has_focus():
+            self.blocked_no_focus += 1
+            raise InputError("jogo não está em primeiro plano; clique não enviado (backend sendinput)")
+        return win32.send_click(self._hwnd_getter(), x, y)
+
 
 class RecordingInput(InputBackend):
     """Backend de teste: registra eventos e repassa a um alvo opcional (simulador)."""
 
-    def __init__(self, sink=None, fail_keys: set[str] | None = None):
+    def __init__(self, sink=None, fail_keys: set[str] | None = None, click_sink=None):
         super().__init__()
         self.sink = sink
+        self.click_sink = click_sink
+        self.clicks: list[tuple[int, int]] = []
         self.events: list[tuple[str, bool]] = []
         self.fail_keys = fail_keys or set()
 
@@ -181,4 +214,16 @@ class RecordingInput(InputBackend):
         self.events.append((key, down))
         if self.sink is not None:
             self.sink(key, down)
+        return True
+
+    focused = True
+
+    def game_has_focus(self) -> bool:
+        return self.focused
+
+    def click(self, x: int, y: int, mode: str = "mensagem") -> bool:
+        self.clicks.append((int(x), int(y)))
+        self.click_modes = getattr(self, "click_modes", []) + [mode]
+        if self.click_sink is not None:
+            self.click_sink(int(x), int(y), mode)
         return True

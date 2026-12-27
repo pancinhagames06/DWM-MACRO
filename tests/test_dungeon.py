@@ -241,3 +241,22 @@ def test_red_scenery_behind_target_panel_is_not_a_target(cfg, tmp_path):
     assert g.reenters == 1
     assert bot.stats["dungeon_walk_steps"] >= 2          # andou até o 1º chefe
     assert bot.stats.get("skills_not_fired", 0) == 0     # nada de habilidade no vazio
+
+
+def _avg_run(cfg, tmp_path, old: bool):
+    clock, g, inp, bot = env(cfg, tmp_path, dg=dict(DG, spawn_delay_s=2.5))
+    if old:   # parâmetros da sessão real de 13/12
+        cfg.dungeon.update(settle_s=2.0, probe_s=0.9, walk_tab_s=0.0)
+    starts = []
+    bot.state_listeners.append(lambda o, n, r: starts.append(clock.now())
+                               if o == State.DUNGEON_LOADING and n == State.SEARCHING_TARGET else None)
+    bot.run(max_time=600, until=lambda b: g.reenters >= 5 and b.state == State.SEARCHING_TARGET)
+    return (starts[-1] - starts[0]) / (len(starts) - 1), bot
+
+
+def test_tuned_dungeon_cycle_is_faster(cfg, tmp_path):
+    import copy
+    old, _ = _avg_run(copy.deepcopy(cfg), tmp_path, True)
+    new, bot = _avg_run(cfg, tmp_path, False)
+    assert new < old - 1.0, (old, new)            # carregamento, espera entre chefes e caminhada
+    assert bot.stats["dungeon_walk_steps"] >= 5    # ainda anda até o 1º chefe…

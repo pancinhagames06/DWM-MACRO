@@ -95,10 +95,15 @@ class SkillManager:
             if s.get("enabled") and str(s["key"]) == choice.key:
                 self.ready_at[i] = now + float(s.get("cooldown_s", 5.0)) + float(self.cfg.get("cooldown_margin_s", 0.3))
                 self.uses[i] = self.uses.get(i, 0) + 1
-                if ds_pct is not None and float(s.get("min_ds_pct", 0)) > 0 and self.fails.get(i, 0) <= 3:
+                if ds_pct is not None and float(s.get("min_ds_pct", 0)) > 0 and self.fails.get(i, 0) < 3:
                     self.pending[i] = (now, ds_pct)
                 break
         self.last_skill_t = now
+
+    def new_combat(self) -> None:
+        """Alvo novo: falhas da conferência pelo DS voltam a zero (o 1º chefe da dungeon costuma estar
+        longe quando a habilidade é apertada — não é motivo para desligar a conferência na sessão toda)."""
+        self.fails.clear()
 
     def verify(self, now: float, ds_pct: float | None, ds_item_recent: bool = False) -> None:
         """Confere se as habilidades apertadas saíram de verdade (o DS caiu). Se não saíram — o jogo
@@ -128,8 +133,8 @@ class SkillManager:
                 log.info("habilidade '%s' (%s) NÃO saiu (DS %.0f%% → %.0f%%) — recarga cancelada, tentando de novo",
                          name, s.get("key"), before, ds_pct)
             else:
-                log.warning("habilidade '%s': %d tentativas seguidas sem o DS cair — parei de conferir pelo DS "
-                            "(confira a barra de DS ou o 'DS mínimo' dessa habilidade)", name, self.fails[i] - 1)
+                log.info("habilidade '%s': 3 tentativas sem o DS cair neste alvo — espera a recarga normal e volta "
+                         "a conferir no próximo alvo", name)
 
     def summary(self) -> dict:
         return {s.get("name", s.get("key")): self.uses.get(i, 0) for i, s in enumerate(self.skills) if s.get("enabled")}

@@ -17,6 +17,16 @@ import numpy as np
 from ..capture import CaptureError
 from ..vision.roi import roi_to_px
 
+def _hsv(h, s, v):
+    return tuple(int(x) for x in cv2.cvtColor(np.uint8([[[h, s, v]]]), cv2.COLOR_HSV2BGR)[0, 0])
+
+
+SIM_MARKER = _hsv(37, 180, 190)          # hexágono verde-limão sob o Digimon
+SIM_GREEN = _hsv(50, 150, 190)           # círculo verde da fase final
+SIM_RED = _hsv(1, 180, 190)              # disco vermelho
+SIM_ORANGE = _hsv(15, 200, 235)          # anel de fogo
+SIM_BLUE = _hsv(89, 90, 220)             # runas azuis
+
 KEY_DIRS = {"W": (0, 1), "S": (0, -1), "A": (-1, 0), "D": (1, 0)}
 
 
@@ -118,6 +128,21 @@ class SimGame:
         self.clicks: list[tuple[float, int, int]] = []
         self.click_modes: list[str] = []
         self._next_boss_at: float | None = None
+        # mecânicas do chefe (Vikaralamon): círculos de perigo e círculos verdes da fase final
+        self.mc = (self.dg or {}).get("mechanics") or {}
+        self.hazards: list[dict] = []
+        self.key_times: list[tuple[float, str]] = []
+        self.move_to: tuple[float, float] | None = None
+        self.walked = 0.0                 # distância andada (teclas ou clique)
+        self.hazard_time = 0.0            # segundos com o Digimon dentro de um círculo de perigo (já ativo)
+        self.hazard_hits = 0              # círculos que acertaram o Digimon
+        self.greens: list[dict] = []
+        self.greens_cleared = 0
+        self.greens_total = 0
+        self.greens_spawned = False
+        self.boss_hits_in_green = 0
+        self.run_start = 0.0
+        self._hz_sched: list[dict] = []
         if self.dg is not None:
             self._start_dungeon()
         elif self.s.monsters_at is not None:
@@ -149,6 +174,11 @@ class SimGame:
         self.button_at = None
         self._boss_idx = 0
         self._spawn_boss(absolute=True)
+        self.run_start = self.t
+        self.hazards, self.greens = [], []
+        self.greens_spawned = False
+        self.greens_cleared = 0
+        self._hz_sched = [dict(h) for h in self.mc.get("hazards", [])]
 
     def _spawn_boss(self, absolute: bool = False) -> None:
         x, y = self.dg["bosses"][self._boss_idx]
@@ -176,6 +206,77 @@ class SimGame:
             self._boss_idx += 1
             self._spawn_boss()
 
+    # ----------------------------------------------------------- mecânicas do chefe
+    def _player_in(self, z: dict) -> bool:
+        return math.hypot((self.px - z["x"]) / z["r"], (self.py - z["y"]) / (0.8 * z["r"])) < 1.0
+
+    def _greens_block(self) -> bool:
+        n = len(self.mc.get("greens", []))
+        return bool(n) and self.greens_cleared < n
+
+    def _mech_tick(self, t: float, dt: float) -> None:
+        if self.t < self.loading_until:
+            return
+        rel = t - self.run_start
+        for h in list(self._hz_sched):
+            if rel >= h["t"]:
+                self._hz_sched.remove(h)
+                self.hazards.append(dict(h, x=self.px + h.get("dx", 0.0), y=self.py + h.get("dy", 0.0),
+                                         born=t, until=t + h.get("dur", 3.0), hit=False))
+        warn = float(self.mc.get("warn_s", 0.6))       # tempo para sair antes do círculo dar dano
+        for z in list(self.hazards):
+            if t >= z["until"]:
+                self.hazards.remove(z)
+                continue
+            if t - z["born"] >= warn and self._player_in(z):
+                self.hazard_time += dt
+                self.hp = max(0.0, self.hp - float(z.get("dps", 25.0)) * dt)
+                if not z["hit"]:
+                    z["hit"] = True
+                    self.hazard_hits += 1
+        boss = next((m for m in self.monsters if m.boss and m.alive), None)
+        if boss is not None and not self.greens_spawned and self.mc.get("greens") and boss.hp <= 0.10 + 1e-9:
+            self.greens_spawned = True
+            for dx, dy in self.mc["greens"]:
+                self.greens.append({"x": self.px + dx, "y": self.py + dy, "r": float(self.mc.get("green_r", 0.45)),
+                                    "stay": 0.0})
+        need = float(self.mc.get("green_stay_s", 1.2))
+        for z in list(self.greens):
+            if self._player_in(z):
+                z["stay"] += dt
+                if z["stay"] >= need:
+                    self.greens.remove(z)
+                    self.greens_cleared += 1
+                    self.greens_total += 1
+
+    def _draw_mechanics(self, img: np.ndarray) -> None:
+        def ell(z):
+            sx, sy = self.world_to_screen(z["x"], z["y"])
+            r = z["r"] * self.ppu
+            return (sx, sy), (int(r), int(r * 0.8))
+        for z in self.hazards:
+            c, ax = ell(z)
+            col = tuple(int(v) for v in z["color"])
+            if z.get("ring"):
+                cv2.ellipse(img, c, ax, 0, 0, 360, col, max(6, ax[0] // 8))
+            else:
+                ov = img.copy()
+                cv2.ellipse(ov, c, ax, 0, 0, 360, col, -1)
+                cv2.addWeighted(ov, 0.85, img, 0.15, 0, img)
+        for z in self.greens:
+            c, ax = ell(z)
+            ov = img.copy()
+            cv2.ellipse(ov, c, ax, 0, 0, 360, SIM_GREEN, -1)
+            cv2.addWeighted(ov, 0.85, img, 0.15, 0, img)
+
+    def _draw_marker(self, img: np.ndarray) -> None:
+        H, W = img.shape[:2]
+        r = int(0.011 * W)
+        cx, cy = W // 2, H // 2
+        pts = np.array([[cx + r * math.cos(math.radians(60 * i)), cy + 0.75 * r * math.sin(math.radians(60 * i))]
+                        for i in range(6)], np.int32)
+        cv2.polylines(img, [pts], True, SIM_MARKER, max(2, r // 4))
+
     def button_visible(self) -> bool:
         if self.force_button:
             return True
@@ -190,6 +291,10 @@ class SimGame:
     def on_click(self, x: int, y: int, mode: str = "mensagem") -> None:
         self.clicks.append((self.t, x, y))
         self.click_modes.append(mode)
+        if self.mc and not self.button_visible():
+            # clique no chão: o Tamer (e o Digimon junto) anda até o ponto
+            self.move_to = (self.px + (x - self.s.width / 2) / self.ppu, self.py - (y - self.s.height / 2) / self.ppu)
+            return
         if not self.dg or not self.dg.get("click_works", True) or not self.button_visible():
             return
         if mode not in self.dg.get("click_modes_ok", ("cursor", "mensagem")):
@@ -270,11 +375,25 @@ class SimGame:
         vx = sum(KEY_DIRS[k][0] for k in self.held if k in KEY_DIRS)
         vy = sum(KEY_DIRS[k][1] for k in self.held if k in KEY_DIRS)
         if vx or vy:
+            self.move_to = None
             n = math.hypot(vx, vy)
             nx = self.px + vx / n * self.s.speed * dt
             ny = self.py + vy / n * self.s.speed * dt
             if not self._in_obstacle(nx, ny, pad=0.0):
+                self.walked += math.hypot(nx - self.px, ny - self.py)
                 self.px, self.py = nx, ny
+        elif self.move_to is not None:
+            dx, dy = self.move_to[0] - self.px, self.move_to[1] - self.py
+            n = math.hypot(dx, dy)
+            step = self.s.speed * dt
+            if n <= step:
+                self.walked += n
+                self.px, self.py = self.move_to
+                self.move_to = None
+            else:
+                self.walked += step
+                self.px += dx / n * step
+                self.py += dy / n * step
         self.max_player_dist = max(self.max_player_dist, math.hypot(self.px, self.py))
         in_combat = False
         tgt = self._target_monster()
@@ -302,6 +421,8 @@ class SimGame:
 
         if self.dg is not None:
             self._dungeon_tick(t)
+            if self.mc:
+                self._mech_tick(t, dt)
 
     def _dist(self, m) -> float:
         return math.hypot(m.x - self.px, m.y - self.py)
@@ -323,6 +444,8 @@ class SimGame:
             self._fake_active = False
 
     def on_key(self, key: str, down: bool) -> None:
+        if down:
+            self.key_times.append((self.t, key))
         if self.t < self.loading_until:
             self.ignored_keys += 1
             self.held.discard(key)
@@ -391,6 +514,10 @@ class SimGame:
                     self.attack_flash_until = self.t + 0.3
             elif m is not None and m.alive and self._dist(m) <= self.s.tab_range:
                 m.hp -= (1.0 / float(self.dg.get("boss_hits", 6))) if m.boss else self.s.damage_per_hit
+                if m.boss and self.mc and self._greens_block():
+                    if self.greens:
+                        self.boss_hits_in_green += 1
+                    m.hp = max(m.hp, 0.08)
                 self.attacks_landed += 1
                 self.ds = max(0.0, self.ds - self.s.ds_per_attack)
                 self.attack_flash_until = self.t + 0.3
@@ -411,6 +538,8 @@ class SimGame:
                 m.dying_at = self.t + self.s.hit_delay_s
             return
         m.hp -= dmg
+        if m.boss and self.mc and self._greens_block():
+            m.hp = max(m.hp, 0.08)
         if m.hp <= 1e-6 and m.alive:
             m.alive = False
             m.respawn_at = self.t + self.s.respawn_s
@@ -495,7 +624,11 @@ class SimGame:
             sx, sy = self.world_to_screen(*self.s.npc_pos)
             cv2.rectangle(img, (sx - int(12 * u), sy - int(30 * u)), (sx + int(12 * u), sy + int(30 * u)), (160, 60, 160), -1)
         # personagem no centro (azul)
+        if self.mc:
+            self._draw_mechanics(img)
         cv2.ellipse(img, (W // 2, H // 2), (int(16 * u), int(30 * u)), 0, 0, 360, (200, 120, 30), -1)
+        if self.mc:
+            self._draw_marker(img)
         if self.s.effects:
             self._effects(img)
         self._ui(img)

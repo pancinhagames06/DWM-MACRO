@@ -166,6 +166,8 @@ DEFAULTS: dict = {
         "verify_after_s": 2.5,
         "min_gain_pct": 2.0,
         "max_ineffective": 3,
+        "spike_jump_pct": 35.0,          # leitura que sobe N pontos de uma vez sem item = pico falso (barra piscando)
+        "spike_confirm": 3,
         "rules": [
             {"name": "Recuperar HP", "enabled": False, "bar": "hp", "below_pct": 60.0, "key": "8", "cooldown_s": 5.0},
             {"name": "Recuperar DS", "enabled": False, "bar": "ds", "below_pct": 30.0, "key": "9", "cooldown_s": 5.0},
@@ -246,7 +248,8 @@ DEFAULTS: dict = {
         "max_walk_steps": 15,            # passos sem achar o chefe → pausa e avisa
         "tabs_per_try": 2,
         "next_boss_wait_s": 8.0,         # após vencer um chefe: espera N s parado (TAB) antes de andar
-        "probe_s": 0.7,                  # intervalo dos TABs de espera
+        "probe_s": 0.4,                  # intervalo dos TABs de espera (entre um chefe e o próximo)
+        "walk_tab_s": 0.4,               # andando até o chefe: TAB a cada N s sem parar de andar
         "boss_timeout_s": 240.0,         # luta com o mesmo chefe por mais que isso → procura de novo
         "kill_max_hp_pct": 50.0,         # alvo some com HP abaixo disso = chefe vencido (golpes de chefe tiram muito)
         "reenter": {
@@ -264,20 +267,87 @@ DEFAULTS: dict = {
             "click_retries": 3,
         },
         "loading_timeout_s": 90.0,
-        "settle_s": 2.0,                 # depois do carregamento, espera a tela assentar
+        "settle_s": 0.8,                 # depois do carregamento, espera a tela assentar
         "skill_after_s": 0.5,            # habilidades só depois de o chefe estar selecionado há N s…
         "skill_valid_within_s": 1.5,     # …e com uma leitura firme do painel do alvo nos últimos N s
         "accept_min_conf": 0.3,          # painel de chefe com leitura abaixo disso não conta como alvo
         "doubt_frames": 30,              # quadros seguidos de leitura duvidosa antes de largar o chefe (~4 s)
         "idle_pause_s": 180.0,           # sem chefe e sem Re-Enter por N s → pausa e avisa
+        "pause_on_low_hp": False,        # HP baixo na dungeon: continua (itens de HP) em vez de pausar
+        # Preparação a cada entrada (antes do 1º chefe): cura se o HP estiver baixo e aperta os atalhos de buff
+        "prep": {
+            "enabled": False,
+            "heal_below_pct": 80.0,      # HP abaixo disso ao entrar → usa o item de HP
+            "heal_key": "",              # vazio = a tecla da 1ª regra de HP da aba de itens
+            "keys": ["F5", "F6"],        # atalhos apertados um a um (aceita ALT+7, ALT+8…)
+            "gap_s": 0.8,                # espera entre um atalho e o próximo (animação do buff)
+        },
+        # Mecânicas do chefe (ex.: Stadium [Vikaralamon] (Solo)): desvio dos círculos e fase dos círculos verdes
+        "mechanics": {
+            "enabled": False,
+            "check_every_s": 0.15,       # olha os círculos em volta da bolinha do Digimon a cada N s
+            "move_keys": {"up": "W", "down": "S", "left": "A", "right": "D"},
+            "dodge_step_s": 0.12,        # segura a direção por N s entre uma conferência e outra
+            "move_with": "mouse",        # mouse = clica no chão logo depois da borda (anda o mínimo); teclado = WASD
+            "click_mode": "auto",        # auto = cursor real com o jogo em primeiro plano, senão mensagem
+            "escape_scale": 1.0,         # multiplica a distância do clique (aumente se ainda ficar dentro)
+            "click_retry_s": 0.8,        # ainda dentro depois de N s → clica mais longe
+            "escape_aspect": 0.75,       # o chão em perspectiva: na vertical a distância na tela é menor
+            "edge_margin": 0.05,         # clica N (fração da largura) depois da borda do ataque
+            "min_escape_frac": 0.08,     # nunca clica mais perto que isso
+            "click_min_s": 0.4,
+            "confirm_checks": 2,         # o ataque tem que aparecer em N olhadas seguidas (ataque normal pisca)
+            "dodge_min_s": 0.8,          # (teclado) anda pelo menos N s (o Digimon demora a acompanhar o Tamer)
+            "dodge_extra_s": 0.3,        # depois de sair do círculo, anda mais N s (margem)
+            "max_dodge_s": 3.0,          # desvio mais longo que isso → desiste e volta a bater
+            "hold_after_s": 1.0,         # depois de desviar, fica N s sem bater (apertar 1 faz o Digimon voltar)
+            "hold_max_s": 6.0,           # runas/fumaça ainda na arena → espera sumir (no máximo N s) para bater
+            "safe_spot": True,           # clica no ponto livre mais perto (fora de todas as manchas do ataque)
+            "safe_clear_frac": 0.025,    # folga do ponto livre até a borda do ataque (fração da largura)
+            "escape_default": "down",    # ataque em volta por igual → anda para baixo na tela (para trás)
+            "separate": {"enabled": False, "after_s": 1.5, "key": "S", "hold_s": 0.6},
+            "after_skill_s": 0.0,        # depois de uma habilidade, espera N s antes de desviar (0 = não espera)
+            "margin": 0.12,              # a bolinha conta como dentro até 12% além da borda do círculo
+            "disabled_hazards": [],      # nomes dos ataques que NÃO deve desviar (aba Dungeon)
+            "buff_marks": {"F6": 3.0},   # buff que deixa marca laranja no chão: ignora anéis por N s depois dele
+            # chefe com HP até N%: ele solta uma chuva de ataques até morrer → só desvia do que é fatal e bate
+            "burst": {"enabled": True, "below_pct": 30.0, "dodge_only": ["Runas azuis"], "keys": []},
+            # câmera longe = mais arena na tela (os círculos verdes da fase final aparecem longe do chefe)
+            "camera": {"zoom_out": 15, "on_prep": True, "on_green_phase": True},
+            # câmera livre do jogo (atalhos em Opções > Short Cut > Camera): liga perto do chefe, sobe e
+            # inclina para ver a arena de cima; desliga a cada Re-Enter (a câmera fica presa na entrada)
+            "free_roam": {"enabled": True, "toggle_key": "[", "up_key": "]", "up_hold_s": 1.5,
+                          "tilt": "arrastar", "tilt_drag_frac": 0.3, "tilt_key": "NUM8", "tilt_hold_s": 1.0,
+                          "setup_after_s": 1.0, "exit_on_reenter": True, "banner_wait_s": 1.2,
+                          "settle_s": 0.4},
+            "click_repeat_s": 0.3,       # repete o clique de desvio depois de N s (cancela um ataque na fila)
+            "hazards": [],               # vazio = perfis padrão (anel de fogo laranja, runas azuis; disco vermelho = buff, desligado)
+            "marker_ranges": [],         # vazio = cor padrão da bolinha (HSV)
+            "green_ranges": [],          # vazio = cor padrão do círculo verde (HSV)
+            "min_axis_frac": 0.045,      # círculo menor que isso (fração da largura) é ignorado (anel do Tamer)
+            "green_phase": {
+                "enabled": True,
+                "boss_hp_pct": 10.0,     # chefe com HP até N% → procura os círculos verdes
+                "circles": 3,
+                "step_s": 0.2,           # anda até o círculo em passos de N s
+                "inside": 1.0,           # bolinha dentro da elipse do círculo (1.0 = até a borda)…
+                "cover_in": 0.5,         # …e pelo menos 50% do chão em volta dela verde
+                "cover_gone": 0.15,      # chão verde abaixo disso = o círculo sumiu
+                "strong_key": "",        # habilidade apertada dentro de cada círculo (vazio = nenhuma)
+                "max_wait_s": 8.0,       # espera o círculo sumir por até N s
+                "timeout_s": 45.0,       # fase inteira
+            },
+        },
     },
     # Buffs: itens de buff na barra de atalhos, renovados antes de acabar
     "buffs": {
         "enabled": False,
         "list": [
-            {"name": "Buff 1", "enabled": False, "key": "ALT+8", "interval_min": 90.0},
-            {"name": "Buff 2", "enabled": False, "key": "ALT+9", "interval_min": 90.0},
-            {"name": "Buff 3", "enabled": False, "key": "ALT+0", "interval_min": 90.0},
+            # tipo "aviso": item de buff que mostra "Same Buff is already effected" quando ainda ativo
+            #              (o macro confere pelo aviso); "simples": só aperta (ex.: habilidade do Tamer)
+            {"name": "Buff 1", "enabled": False, "key": "ALT+8", "interval_min": 90.0, "tipo": "aviso"},
+            {"name": "Buff 2", "enabled": False, "key": "ALT+9", "interval_min": 90.0, "tipo": "aviso"},
+            {"name": "Buff 3", "enabled": False, "key": "ALT+0", "interval_min": 90.0, "tipo": "aviso"},
         ],
         "confirm_template": "templates/buffs/aviso_buff.png",   # texto "Same Buff is already effected"
         "threshold": 0.70,
@@ -290,7 +360,12 @@ DEFAULTS: dict = {
     },
     "recovery": {"max_capture_failures": 5, "error_retry_s": 2.0, "max_error_recoveries": 3},
     "logging": {"level": "INFO", "dir": "logs", "save_debug_frames": False, "debug_frame_every_s": 5.0,
-                "max_debug_frames": 300, "debug_jpeg_quality": 80},
+                "max_debug_frames": 300, "debug_jpeg_quality": 80,
+                "save_dodge_frames": True, "max_dodge_frames": 60,
+                # caixa-preta (dungeon): 10 s antes + 3 s depois de cada desvio / queda forte de HP / morte
+                "blackbox": {"enabled": True, "only_dungeon": True, "fps": 6.0, "before_s": 10.0, "after_s": 3.0,
+                             "scale": 0.6, "quality": 75, "max_events": 30, "on_dodge": True,
+                             "hp_drop_pct": 35.0, "death_hp_pct": 3.0}},
 }
 
 # Seções de arquivos antigos (v1, HSV) que podem ser aproveitadas sem risco
@@ -369,6 +444,8 @@ def validate(cfg: Section) -> None:
     for b in (cfg.get("buffs") or {}).get("list", []):
         if b.get("enabled"):
             _check_key(f"buff '{b.get('name')}'", b.get("key"))
+            if b.get("tipo", "aviso") not in ("aviso", "simples"):
+                raise ConfigError(f"buff '{b.get('name')}': tipo deve ser 'aviso' ou 'simples'")
             if float(b.get("interval_min", 0)) < 1:
                 raise ConfigError(f"buff '{b.get('name')}': intervalo deve ser de pelo menos 1 min")
 
@@ -411,6 +488,21 @@ def validate(cfg: Section) -> None:
         pos = dg.reenter.get("pos")
         if not (isinstance(pos, list) and len(pos) == 2 and all(0 <= float(v) <= 1 for v in pos)):
             raise ConfigError("dungeon.reenter.pos deve ser [x, y] entre 0 e 1")
+        prep = dg.get("prep") or {}
+        for k in prep.get("keys") or []:
+            _check_key("dungeon.prep.keys", k)
+        if prep.get("heal_key"):
+            _check_key("dungeon.prep.heal_key", prep.get("heal_key"))
+        mech = dg.get("mechanics") or {}
+        for d, k in (mech.get("move_keys") or {}).items():
+            _check_key(f"dungeon.mechanics.move_keys.{d}", k)
+        gp = mech.get("green_phase") or {}
+        if gp.get("strong_key"):
+            _check_key("dungeon.mechanics.green_phase.strong_key", gp.get("strong_key"))
+        for hz in mech.get("hazards") or []:
+            rs = hz.get("ranges") if isinstance(hz, dict) else None
+            if not rs or not all(isinstance(r, list) and len(r) == 6 for r in rs):
+                raise ConfigError("dungeon.mechanics.hazards: cada perfil precisa de 'ranges' [[h,s,v,h,s,v], …]")
     if cfg.combat.mode not in ("normal", "hitkill"):
         raise ConfigError("combat.mode deve ser 'normal' ou 'hitkill'")
     if cfg.monster_detection.mode not in ("barra", "mancha"):
@@ -457,6 +549,27 @@ def load_config(path: str | Path = "config/config.yaml", overrides: dict | None 
         oc["charset"] = CHARSET_UPPER
         notes.append("CAPTCHA: lista de caracteres atualizada para só maiúsculas (o CAPTCHA real usa maiúsculas); "
                      "use 'Maiúsculas e minúsculas' na aba CAPTCHA se precisar")
+    # buffs sem tipo (versão anterior): habilidades do Tamer e buffs curtos não têm o aviso "Same Buff"
+    for b in (data.get("buffs") or {}).get("list", []) or []:
+        if b.get("tipo") == "aviso" and float(b.get("interval_min", 90)) < 15:
+            b["tipo"] = "simples"   # buff de item dura horas; intervalo curto = habilidade (sem aviso)
+            if b.get("enabled"):
+                notes.append(f"Buff '{b.get('name')}' (a cada {float(b['interval_min']):g} min) passou para o tipo "
+                             f"'simples': com intervalo curto é habilidade, que não mostra o aviso 'Same Buff'")
+        if "tipo" not in b:
+            short = float(b.get("interval_min", 90)) < 15 or "SKILL" in str(b.get("name", "")).upper() \
+                or "HABILIDADE" in str(b.get("name", "")).upper()
+            b["tipo"] = "simples" if short else "aviso"
+            if short and b.get("enabled"):
+                notes.append(f"Buff '{b.get('name')}' marcado como tipo 'simples' (sem o aviso 'Same Buff'): "
+                             f"agora só é apertado, sem travar o farm conferindo")
+    dgd = data.get("dungeon") or {}
+    if path.exists() and float(dgd.get("settle_s", 0.8)) == 2.0:
+        dgd["settle_s"] = 0.8
+        notes.append("Dungeon: espera após o carregamento reduzida de 2 s para 0,8 s")
+    if path.exists() and float(dgd.get("probe_s", 0.4)) > 0.5:
+        notes.append(f"Dungeon: TAB de espera entre chefes de {float(dgd['probe_s']):g} s para 0,4 s")
+        dgd["probe_s"] = 0.4
     rr = data.get("dungeon", {}).get("reenter", {})
     if path.exists() and float(rr.get("wait_after_last_s", 4.0)) == 30.0:
         rr["wait_after_last_s"] = 7.0   # padrão antigo: longo demais, o jogo tira da dungeon em ~10 s

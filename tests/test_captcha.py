@@ -292,3 +292,37 @@ def test_no_detection_when_uncalibrated_logs_warning(cfg, tmp_path, caplog):
         bot.run(max_time=15)
     assert bot.stats["captchas"] == 0
     assert any("NÃO CALIBRADO" in r.getMessage() for r in caplog.records)
+
+
+def test_captcha_check_runs_in_background_with_real_clock(cfg, tmp_path):
+    """Com o relógio real a busca do CAPTCHA (~50 ms) roda em outra thread: o laço de combate não espera."""
+    import time as _t
+    from dmo_macro.clock import RealClock
+    from dmo_macro.farm import CaptchaDetected, FarmBot
+    from dmo_macro.input_backend import RecordingInput
+    from dmo_macro.sim.game import SimConfig, SimGame
+    calibrate(cfg, tmp_path)
+    cfg.captcha.ocr.enabled = False
+    g = SimGame(cfg, SimConfig(seed=3, n_monsters=4))
+    g.captcha_text = "a7%K$2@"
+    frame = g.grab()
+    bot = FarmBot(cfg, g, RecordingInput(), RealClock())
+    bot.state = State.ATTACKING
+    assert bot._captcha_async
+    slow = bot.captcha_detector.detect
+    bot.captcha_detector.detect = lambda f: (_t.sleep(0.05), slow(f))[1]
+    raised = False
+    worst = 0.0
+    t_end = _t.monotonic() + 5
+    while _t.monotonic() < t_end:
+        t0 = _t.monotonic()
+        try:
+            bot._check_captcha(frame)
+        except CaptchaDetected:
+            raised = True
+            break
+        worst = max(worst, _t.monotonic() - t0)
+        _t.sleep(0.02)
+    bot._captcha_quit = True
+    assert raised
+    assert worst < 0.02          # nunca bloqueou pela busca de 50 ms

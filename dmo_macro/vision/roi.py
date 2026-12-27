@@ -37,6 +37,27 @@ def _close_gaps(cols: np.ndarray, max_gap: int) -> np.ndarray:
     return out
 
 
+def _drop_specks(cols: np.ndarray, edge: int = 4, min_gap: int = 3) -> np.ndarray:
+    """Tira um pedacinho solto (1–2 colunas) colado na borda direita, separado do resto: a borda da barra
+    brilhando fazia a barra parecer cheia (o buraco até ela era 'fechado' como se fosse texto)."""
+    out = cols.copy()
+    n = cols.size
+    nz = np.nonzero(cols)[0]
+    if nz.size == 0:
+        return out
+    j = int(nz.max()) + 1
+    i = j
+    while i > 0 and cols[i - 1]:
+        i -= 1
+    if j - i <= 2 and i >= n - edge:
+        k = i
+        while k > 0 and not cols[k - 1]:
+            k -= 1
+        if k > 0 and i - k >= min_gap:
+            out[i:j] = False
+    return out
+
+
 def bar_fill(mask: np.ndarray, column_ratio: float = 0.3, gap_frac: float = 0.25,
              ignore: np.ndarray | None = None) -> tuple[float, float]:
     """Preenchimento (0..1) de uma barra horizontal que enche da esquerda
@@ -57,6 +78,9 @@ def bar_fill(mask: np.ndarray, column_ratio: float = 0.3, gap_frac: float = 0.25
     else:
         cols = hit.mean(axis=0) >= column_ratio
     n = cols.size
+    if not cols.any():
+        return 0.0, 0.0
+    cols = _drop_specks(cols)
     if not cols.any():
         return 0.0, 0.0
     cols = _close_gaps(cols, max(2, int(gap_frac * n)))

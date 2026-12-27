@@ -7,14 +7,14 @@ keys: {target: TAB, attack: '1', forward: W, backward: S, left: A, right: D}
 hotkeys: {pause_resume: F11, stop: F12, emergency_stop: PAUSE}
 timing: {start_countdown_s: 3.0, loop_interval_s: 0.05, after_tab_s: 0.05, tab_interval_s: 0.05, attack_interval_s: 0.05,
   combat_poll_s: 0.1, hp_check_interval_s: 0.05, combat_timeout_s: 45.0, search_frames_before_patrol: 4}
-targeting: {max_tab_attempts: 4, max_tab_attempts_after_step: 2, target_lost_confirm_frames: 3, require_visual_candidate: false,
+targeting: {max_tab_attempts: 4, max_tab_attempts_after_step: 2, target_lost_confirm_frames: 3, require_visual_candidate: true,
   max_unanswered_tabs: 24}
 combat:
   mode: hitkill
   hitkill: {poll_s: 0.05, hit_drop_pct: 4.0, confirm_readings: 2, fresh_min_hp_pct: 95.0, dying_check_s: 0.12, reattack_s: 0.6,
     max_attacks_without_hit: 5, extra_tab_attempts: 3}
   skills:
-    enabled: true
+    enabled: false
     verify_after_s: 1.2
     min_ds_drop_pct: 1.0
     only_skills: false
@@ -23,10 +23,10 @@ combat:
     near_radius_frac: 0.2
     list:
     - {name: Habilidade F1, enabled: false, key: F1, cooldown_s: 5.0, area: false, min_monsters: 1, min_ds_pct: 0.0}
-    - {name: F2 DO BLOOM, enabled: true, key: F2, cooldown_s: 22.0, area: false, min_monsters: 1, min_ds_pct: 10.0}
+    - {name: F2 DO BLOOM, enabled: false, key: F2, cooldown_s: 22.0, area: false, min_monsters: 1, min_ds_pct: 10.0}
     - {name: Habilidade F3, enabled: false, key: F3, cooldown_s: 5.0, area: false, min_monsters: 1, min_ds_pct: 0.0}
-    - {name: Habilidade F4, enabled: false, key: F4, cooldown_s: 8.0, area: true, min_monsters: 1, min_ds_pct: 15.0}
-    - {name: HABILIDADE DO KEENAN KRIER, enabled: true, key: '5', cooldown_s: 120.0, area: false, min_monsters: 1, min_ds_pct: 0.0}
+    - {name: Habilidade F4, enabled: true, key: F4, cooldown_s: 9.0, area: true, min_monsters: 1, min_ds_pct: 15.0}
+    - {name: F5 BLOOM TOL, enabled: false, key: F5, cooldown_s: 180.0, area: false, min_monsters: 1, min_ds_pct: 0.0}
 target_panel:
   roi: [0.43021, 0.04825, 0.51094, 0.06623]
   colors: ['#ec4e3b', '#da3c2e', '#c53629', '#b13023', '#812218', '#8a261a', '#8c261b', '#91271c']
@@ -51,6 +51,12 @@ target_profiles:
     colors: ['#806456', '#64524a']
     tolerance: 20
     min_pixels_pct: 1.0
+  - name: Blossomon
+    active: false
+    roi: [0.51406, 0.01514, 0.54167, 0.07663]
+    colors: ['#ffff9b']
+    tolerance: 20
+    min_pixels_pct: 1.0
 bars:
   digimon_hp:
     roi: [0.05208, 0.11542, 0.11979, 0.12583]
@@ -73,9 +79,12 @@ items:
   verify_after_s: 2.5
   min_gain_pct: 2.0
   max_ineffective: 3
+  spike_jump_pct: 35.0
+  spike_confirm: 3
   rules:
   - {name: Chocolate HP, enabled: true, bar: hp, below_pct: 80.0, key: '0', cooldown_s: 10.0}
-  - {name: Recuperar DS, enabled: true, bar: ds, below_pct: 30.0, key: '9', cooldown_s: 10.0}
+  - {name: Recuperar DS, enabled: true, bar: ds, below_pct: 15.0, key: '9', cooldown_s: 10.0}
+  - {name: Franguinho 50%, enabled: true, bar: hp, below_pct: 40.0, key: '8', cooldown_s: 30.0}
 monster_detection:
   mode: barra
   roi: [0.13073, 0.193, 0.92396, 0.8666]
@@ -145,16 +154,17 @@ navigation:
     left: [-1, 0]
     right: [1, 0]
 dungeon:
-  enabled: true
-  bosses: 4
+  enabled: false
+  bosses: 1
   max_runs: 0
   walk_step_s: 1.0
   max_walk_steps: 15
   tabs_per_try: 2
   next_boss_wait_s: 8.0
-  probe_s: 0.9
+  probe_s: 0.4
+  walk_tab_s: 0.4
   boss_timeout_s: 245.0
-  kill_max_hp_pct: 50.0
+  kill_max_hp_pct: 10.0
   reenter:
     method: posicao
     click_mode: auto
@@ -169,12 +179,90 @@ dungeon:
     wait_result_s: 25.0
     click_retries: 3
   loading_timeout_s: 90.0
-  settle_s: 2.0
+  settle_s: 0.8
   skill_after_s: 0.5
   skill_valid_within_s: 1.5
   accept_min_conf: 0.3
   doubt_frames: 30
   idle_pause_s: 180.0
+  pause_on_low_hp: false
+  prep:
+    enabled: true
+    heal_below_pct: 80.0
+    heal_key: ''
+    keys: [F5, F6]
+    gap_s: 0.8
+  mechanics:
+    enabled: true
+    check_every_s: 0.15
+    move_keys: {up: W, down: S, left: A, right: D}
+    dodge_step_s: 0.12
+    move_with: mouse
+    click_mode: auto
+    escape_scale: 1.0
+    click_retry_s: 0.8
+    escape_aspect: 0.75
+    edge_margin: 0.05
+    min_escape_frac: 0.08
+    click_min_s: 0.4
+    confirm_checks: 2
+    dodge_min_s: 0.8
+    dodge_extra_s: 0.25
+    max_dodge_s: 2.0
+    hold_after_s: 1.0
+    hold_max_s: 6.0
+    safe_spot: true
+    safe_clear_frac: 0.025
+    escape_default: down
+    separate: {enabled: false, after_s: 1.5, key: S, hold_s: 0.6}
+    after_skill_s: 0.8
+    margin: 0.12
+    disabled_hazards: [Fumaça preta]
+    buff_marks: {F6: 3.0}
+    burst:
+      enabled: true
+      below_pct: 30.0
+      dodge_only: [Runas azuis]
+      keys: []
+    camera: {zoom_out: 15, on_prep: true, on_green_phase: true}
+    free_roam: {enabled: true, toggle_key: '[', up_key: ']', up_hold_s: 1.5, tilt: arrastar, tilt_drag_frac: 0.3, tilt_key: NUM8,
+      tilt_hold_s: 1.0, setup_after_s: 1.0, exit_on_reenter: true, banner_wait_s: 1.2, settle_s: 0.4}
+    click_repeat_s: 0.3
+    hazards: []
+    marker_ranges: []
+    green_ranges: []
+    min_axis_frac: 0.045
+    green_phase: {enabled: true, boss_hp_pct: 10.0, circles: 2, step_s: 0.2, inside: 1.0, cover_in: 0.5, cover_gone: 0.15,
+      strong_key: '', max_wait_s: 8.0, timeout_s: 45.0}
   skill_min_conf: 0.85
+buffs:
+  enabled: false
+  list:
+  - {name: BUFF DMG, enabled: true, key: ALT+8, interval_min: 90.0, tipo: aviso}
+  - {name: BUFF DEF, enabled: true, key: ALT+9, interval_min: 90.0, tipo: aviso}
+  - {name: BUFF EV, enabled: true, key: ALT+0, interval_min: 85.0, tipo: aviso}
+  - {name: SKILL TAMER, enabled: false, key: ALT+1, interval_min: 4.0, tipo: simples}
+  - {name: SKILL TAMER 2, enabled: false, key: ALT+2, interval_min: 2.5, tipo: simples}
+  - {name: SKILL TAMER 3, enabled: true, key: ALT+3, interval_min: 2.0, tipo: simples}
+  - {name: BUFF HP, enabled: true, key: F5, interval_min: 3.0, tipo: simples}
+  - {name: BUFF VA, enabled: true, key: F6, interval_min: 1.0, tipo: simples}
+  confirm_template: templates/buffs/aviso_buff.png
+  threshold: 0.7
+  confirm_key: ENTER
+  dialog_wait_s: 1.2
+  confirm_wait_s: 0.6
+  gap_s: 0.8
+  check_every_s: 5.0
+  state_file: config/estado_buffs.json
 recovery: {max_capture_failures: 5, error_retry_s: 2.0, max_error_recoveries: 3}
-logging: {level: INFO, dir: logs, save_debug_frames: false, debug_frame_every_s: 5.0, max_debug_frames: 300, debug_jpeg_quality: 80}
+logging:
+  level: INFO
+  dir: logs
+  save_debug_frames: true
+  debug_frame_every_s: 5.0
+  max_debug_frames: 300
+  debug_jpeg_quality: 80
+  save_dodge_frames: true
+  max_dodge_frames: 60
+  blackbox: {enabled: true, only_dungeon: true, fps: 6.0, before_s: 10.0, after_s: 3.0, scale: 0.6, quality: 75, max_events: 30,
+    on_dodge: true, hp_drop_pct: 35.0, death_hp_pct: 3.0}

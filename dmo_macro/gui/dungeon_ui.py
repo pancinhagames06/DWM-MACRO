@@ -83,9 +83,106 @@ class DungeonTab:
                           "resultado aberta.",
                   style="Muted.TLabel", wraplength=780, justify="left").grid(row=12, column=0, columnspan=3,
                                                                              sticky="w", padx=8, pady=4)
+        self._prep_box(app, parent)
+        self._mech_box(app, parent)
         self.run_lbl = ttk.Label(parent, text="", style="Ok.TLabel")
         self.run_lbl.pack(anchor="w", padx=12, pady=4)
         self.refresh()
+
+    # ------------------------------------------------------------ preparação
+    def _prep_box(self, app, parent):
+        from .widgets import row_label
+        pr = app.sec("dungeon", "prep")
+        d = app.lf(parent, "Preparação a cada entrada (antes do 1º chefe)")
+        app.check(d, 0, "Curar e usar os buffs ao entrar na dungeon", pr, "enabled")
+        app.num(d, 1, "Curar se o HP estiver abaixo de (%):", pr, "heal_below_pct", 0, 100, 5)
+        row_label(d, "Tecla de cura (vazio = item de HP da aba Itens):", 2)
+        ttk.Entry(d, textvariable=app.binder.var(pr, "heal_key", str), width=12).grid(
+            row=2, column=1, sticky="w", padx=4, pady=2)
+        row_label(d, "Atalhos de buff, em ordem (separe por vírgula):", 3)
+        kv = tk.StringVar(value=", ".join(str(k) for k in (app.cfg.dungeon.prep.get("keys") or [])))
+
+        def write(*_):
+            keys = [k.strip().upper() for k in kv.get().replace(";", ",").split(",") if k.strip()]
+            self.app.cfg.dungeon.prep["keys"] = keys
+            self.app.mark_dirty()
+        kv.trace_add("write", write)
+        ttk.Entry(d, textvariable=kv, width=30).grid(row=3, column=1, sticky="w", padx=4, pady=2)
+        app.num(d, 4, "Espera entre um atalho e o próximo (s):", pr, "gap_s", 0, 5, 0.1)
+        ttk.Label(d, text="Ex.: F5, F6 (habilidades do Tamer) ou ALT+7, ALT+8 (itens da 2ª barra). Buffs longos "
+                          "(1h30) ficam melhor na aba Buffs, que renova só quando acaba.",
+                  style="Muted.TLabel", wraplength=780, justify="left").grid(row=5, column=0, columnspan=3,
+                                                                             sticky="w", padx=8, pady=4)
+
+    # ------------------------------------------------------------ mecânicas
+    def _mech_box(self, app, parent):
+        m = app.sec("dungeon", "mechanics")
+        gp = app.sec("dungeon", "mechanics", "green_phase")
+        e = app.lf(parent, "Mecânicas do chefe (ex.: Stadium [Vikaralamon] Solo)")
+        app.check(e, 0, "Desviar dos ataques (anel de fogo laranja, runas azuis, fumaça preta)", m, "enabled")
+        app.num(e, 1, "Olhar os círculos a cada (s):", m, "check_every_s", 0.05, 2, 0.05)
+        app.num(e, 2, "Depois de sair do círculo, andar mais (s):", m, "dodge_extra_s", 0, 2, 0.05)
+        app.num(e, 3, "Desvio mais longo que (s) → volta a bater:", m, "max_dodge_s", 0.5, 10, 0.5)
+        app.num(e, 4, "Ignorar círculos menores que (fração da largura):", m, "min_axis_frac", 0.01, 0.3, 0.005)
+        app.num(e, 14, "Depois de uma habilidade, esperar a animação (s):", m, "after_skill_s", 0, 3, 0.1)
+        app.choice(e, 15, "Como sair do ataque:", m, "move_with",
+                   [("mouse", "Clique no chão (anda o mínimo)"), ("teclado", "Teclas W A S D")])
+        app.num(e, 17, "Distância do clique (x):", m, "escape_scale", 0.3, 3, 0.1)
+        # quais ataques desviar (cada um pode ser ligado/desligado para testar)
+        from ..mechanics import DEFAULT_HAZARDS
+        hb = ttk.Frame(e)
+        hb.grid(row=18, column=0, columnspan=3, sticky="w", padx=8, pady=2)
+        ttk.Label(hb, text="Desviar de:").pack(side="left")
+        off = set(app.cfg.dungeon.mechanics.get("disabled_hazards") or [])
+        self.hz_vars = {}
+        for hz in DEFAULT_HAZARDS:
+            if not hz.get("enabled", True):
+                continue
+            v = tk.BooleanVar(value=hz["name"] not in off)
+            self.hz_vars[hz["name"]] = v
+
+            def upd(*_):
+                self.app.cfg.dungeon.mechanics["disabled_hazards"] = [n for n, bv in self.hz_vars.items()
+                                                                       if not bv.get()]
+                self.app.mark_dirty()
+            v.trace_add("write", upd)
+            ttk.Checkbutton(hb, text=hz["name"], variable=v).pack(side="left", padx=6)
+        app.num(e, 16, "Depois de desviar, ficar sem bater por (s):", m, "hold_after_s", 0, 10, 0.5)
+        app.check(e, 5, "Fase final: entrar nos círculos verdes", gp, "enabled")
+        app.num(e, 6, "…quando o chefe estiver com HP até (%):", gp, "boss_hp_pct", 1, 50, 1)
+        app.num(e, 7, "Quantidade de círculos verdes:", gp, "circles", 1, 10, 1, int)
+        app.num(e, 8, "Esperar cada círculo sumir por até (s):", gp, "max_wait_s", 1, 30, 0.5)
+        from .widgets import row_label
+        row_label(e, "Habilidade dentro do círculo (vazio = nenhuma):", 9)
+        ttk.Entry(e, textvariable=app.binder.var(gp, "strong_key", str), width=12).grid(
+            row=9, column=1, sticky="w", padx=4, pady=2)
+        btns = ttk.Frame(e)
+        btns.grid(row=10, column=0, columnspan=3, sticky="w", padx=8, pady=4)
+        ttk.Button(btns, text="Testar a detecção na tela agora", command=self.test_mech).pack(side="left")
+        self.mech_preview = ImagePane(e, width=420, height=240)
+        self.mech_preview.grid(row=11, column=0, columnspan=3, sticky="w", padx=8, pady=4)
+        self.mech_status = ttk.Label(e, text="", style="Muted.TLabel", wraplength=780, justify="left")
+        self.mech_status.grid(row=12, column=0, columnspan=3, sticky="w", padx=8)
+        ttk.Label(e, text="A referência é a bolinha verde (hexágono) embaixo do Digimon: quando a área em volta dela fica "
+                          "coberta por um ataque (o ataque tem que continuar na tela por 2 olhadas — o ataque normal do "
+                          "chefe só pisca e é ignorado), o macro para de apertar o ataque, clica no chão logo depois "
+                          "da borda (ou anda com W A S D) e fica alguns segundos sem bater. Cada desvio grava uma "
+                          "imagem em logs\\desvios para conferir. "
+                          "Na fase final ele para de bater, entra em cada círculo verde e espera ele sumir. Use "
+                          "'Testar a detecção' com um círculo na tela: a bolinha aparece com uma cruz, os perigos em "
+                          "vermelho e os círculos verdes em verde.",
+                  style="Muted.TLabel", wraplength=780, justify="left").grid(row=13, column=0, columnspan=3,
+                                                                             sticky="w", padx=8, pady=4)
+
+    def test_mech(self):
+        from ..mechanics import MechanicsDetector, draw_mech
+        frame = self.app.get_frame()
+        if frame is None:
+            return
+        v = MechanicsDetector(dict(self.app.cfg.dungeon.mechanics)).view(frame, want_green=True)
+        img = draw_mech(frame, v)
+        self.mech_preview.show(img)
+        self.mech_status.configure(text=v.detail, style="Ok.TLabel" if v.marker else "Bad.TLabel")
 
     # 'pos' é uma lista [x, y]: duas caixas ligadas aos índices
     def _pos_rows(self, c):
@@ -196,3 +293,4 @@ class DungeonTab:
         self.run_lbl.configure(text=f"Nesta execução: {bot.dg_runs} dungeon(s) concluída(s) · chefe "
                                     f"{min(bot.dg_kills + 1, int(bot.cfg.dungeon.bosses))}/{int(bot.cfg.dungeon.bosses)}"
                                     f" · {bot.stats['dungeon_bosses']} chefes vencidos{avg}")
+

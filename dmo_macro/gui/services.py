@@ -165,6 +165,36 @@ class GameLink:
             raise RuntimeError(f"janela '{cfg.window.title_contains}' não encontrada")
         return wins[0][0]
 
+    def test_buff(self, cfg, buff: dict) -> str:
+        """Usa um buff agora, como o macro faria, conferindo pelo aviso do jogo qual jeito de enviar funciona."""
+        import logging as _lg
+        from ..buffs import BuffManager
+        if self.simulate:
+            return "simulador: teste de buff só no jogo"
+        hwnd = self._hwnd(cfg)
+        inp = self._backend(cfg, hwnd)
+        bc = dict(cfg.buffs)
+        bm = BuffManager(bc, inp, time.sleep, time.monotonic, lambda: self.capture(cfg),
+                         cfg.input.get("key_press_duration_s", 0.05))
+        records = []
+
+        class _H(_lg.Handler):
+            def emit(self, r):
+                records.append(r.getMessage())
+        h = _H()
+        lg = _lg.getLogger("dmo.buffs")
+        lg.addHandler(h)
+        try:
+            result = bm.renew(dict(buff, enabled=True))
+        finally:
+            lg.removeHandler(h)
+            inp.release_all()
+        mode = bm.MODE_NAMES.get(bm.good_mode or "", "nenhum")
+        head = {"renovado": "RENOVADO (aviso confirmado)", "aplicado": "ATIVADO e conferido",
+                "falhou": "NÃO ativou"}[result]
+        return f"buff '{buff.get('name')}' ({buff.get('key')}): {head}. Jeito de enviar que funcionou: {mode}." + \
+            ("" if result != "falhou" else " " + " | ".join(records[-3:]))
+
     def test_tab(self, cfg) -> str:
         """Envia TAB pelo backend escolhido e diz se o painel do alvo mudou."""
         if self.simulate:

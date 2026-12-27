@@ -36,6 +36,8 @@ class BuffManager:
         self.used = 0
         self.confirmed = 0
         self.failed = 0
+        self.good_mode: str | None = None       # jeito de enviar Alt+N que o jogo aceitou
+        self.fail_streak: dict[str, int] = {}
         self._finder: ButtonFinder | None = None
         self._finder_key = None
         self._load_state()
@@ -74,7 +76,10 @@ class BuffManager:
             data = json.loads(p.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return
+        if not data.get("conferido"):
+            return   # estado de versões antigas (uso não conferido pelo jogo): renova de novo, conferindo
         now, wall = self.now(), self.wall()
+        self.good_mode = data.get("modo_atalho") or None
         for k, w in (data.get("ultimo_uso") or {}).items():
             try:
                 self.last[k] = now - max(0.0, wall - float(w))
@@ -87,6 +92,8 @@ class BuffManager:
             return
         now, wall = self.now(), self.wall()
         data = {"ultimo_uso": {k: wall - (now - t) for k, t in self.last.items()},
+                "modo_atalho": self.good_mode,
+                "conferido": True,
                 "nota": "horário (epoch) do último uso de cada buff — usado para não renovar antes da hora"}
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -121,42 +128,134 @@ class BuffManager:
             return False
         return f.find_fast(frame).found
 
-    def renew(self, b: dict) -> str:
-        """Usa um buff e confirma o aviso se aparecer. Retorna 'renovado', 'aplicado' ou 'falhou'."""
-        name, key = b.get("name", b.get("key")), str(b.get("key"))
-        confirm_key = str(self.cfg.get("confirm_key", "ENTER"))
+    def _press(self, b: dict, mode: str) -> bool:
+        """Aperta o atalho. False = este jeito de enviar não está disponível agora (ex.: teclado do
+        sistema com o jogo sem foco) — nunca derruba o farm."""
         self.inp.release_all()
-        self.inp.tap(key, self.wait, self.press_s)
+        try:
+            self.inp.tap_combo(str(b.get("key")), mode, self.wait, self.press_s)
+        except Exception as exc:
+            log.info("buff '%s' (%s): não enviei por %s agora (%s)", b.get("name"), b.get("key"),
+                     self.MODE_NAMES.get(mode, mode), exc)
+            return False
         self.used += 1
+        return True
+
+    def _wait_dialog(self) -> bool:
         deadline = self.now() + float(self.cfg.get("dialog_wait_s", 1.2))
-        seen = False
         while True:
             self.wait(0.15)
             if self.dialog_visible(self.grab()):
-                seen = True
-                break
+                return True
             if self.now() >= deadline:
-                break
-        if not seen:
-            # sem aviso: o buff não estava ativo e foi aplicado direto (ou a tecla não pegou)
-            self.last[self.ident(b)] = self.now()
-            self._save_state()
-            log.info("buff '%s' (%s) usado — sem aviso de 'buff já ativo' (aplicado direto)", name, key)
-            return "aplicado"
-        for attempt in range(2):
+                return False
+
+    def _confirm(self) -> bool:
+        confirm_key = str(self.cfg.get("confirm_key", "ENTER"))
+        for _ in range(2):
             self.inp.tap(confirm_key, self.wait, self.press_s)
             self.wait(float(self.cfg.get("confirm_wait_s", 0.6)))
             if not self.dialog_visible(self.grab()):
-                self.confirmed += 1
-                self.last[self.ident(b)] = self.now()
-                self._save_state()
-                log.info("buff '%s' (%s) renovado — aviso confirmado com %s", name, key, confirm_key)
-                return "renovado"
+                return True
+        return False
+
+    def _modes(self) -> list[str]:
+        try:
+            modes = list(self.inp.combo_modes())
+        except Exception:
+            modes = ["mensagem"]
+        if self.good_mode in modes:
+            modes.remove(self.good_mode)
+            modes.insert(0, self.good_mode)
+        return modes
+
+    MODE_NAMES = {"estado": "mensagem com Alt marcado", "mensagem": "mensagem simples",
+                  "sistema": "teclado do sistema (jogo em foco)"}
+
+    def renew(self, b: dict) -> str:
+        """Usa um buff e CONFERE pelo jogo que ele pegou:
+        - aviso 'Same Buff is already effected' → confirma com Enter: renovado;
+        - sem aviso → aperta de novo: se agora o aviso aparece, o 1º toque aplicou o buff (Enter renova,
+          sem efeito colateral); se nem assim, a tecla não chegou ao jogo → tenta outro jeito de enviar.
+        Retorna 'renovado', 'aplicado' ou 'falhou'."""
+        name, key = b.get("name", b.get("key")), str(b.get("key"))
+        ident = self.ident(b)
+        if b.get("tipo", "aviso") == "simples":
+            # habilidade/buff sem o aviso "Same Buff" (ex.: habilidade do Tamer): só aperta, sem conferir
+            modes = self._modes()
+            if not modes or not self._press(b, modes[0]):
+                self._retry_soon(b, 30.0)
+                log.info("buff '%s' (%s) adiado 30 s: o jeito de enviar que funciona (%s) precisa do jogo em "
+                         "primeiro plano", name, key, self.MODE_NAMES.get(self.good_mode or "", "?"))
+                return "falhou"
+            self.last[ident] = self.now()
+            self._save_state()
+            log.info("buff '%s' (%s) usado (tipo simples, sem aviso para conferir)", name, key)
+            return "aplicado"
+        tried = []
+        modes = self._modes()
+        if self.good_mode:
+            # já se sabe o jeito que o jogo aceita: não perde tempo testando os outros
+            modes = [m for m in modes if m == self.good_mode]
+            if not modes:
+                self._retry_soon(b, 30.0)
+                log.info("buff '%s' (%s) adiado 30 s: o jeito que funciona (%s) precisa do jogo em primeiro "
+                         "plano", name, key, self.MODE_NAMES.get(self.good_mode, self.good_mode))
+                return "falhou"
+        for mode in modes:
+            tried.append(self.MODE_NAMES.get(mode, mode))
+            if not self._press(b, mode):
+                continue
+            if self._wait_dialog():
+                result = "renovado"
+            else:
+                self.wait(0.4)
+                if not self._press(b, mode) or not self._wait_dialog():
+                    log.info("buff '%s' (%s): por %s o jogo não reagiu (nem aviso na 2ª vez) — tentando outro "
+                             "jeito de enviar", name, key, self.MODE_NAMES.get(mode, mode))
+                    continue
+                result = "aplicado"
+            if not self._confirm():
+                self.failed += 1
+                self._retry_soon(b, 120.0)
+                log.warning("buff '%s' (%s): o aviso continuou na tela depois do Enter — tento de novo em 2 min",
+                            name, key)
+                return "falhou"
+            if self.good_mode != mode:
+                self.good_mode = mode
+                log.info("buffs: o jogo aceita os atalhos com Alt por %s — fica como primeira opção",
+                         self.MODE_NAMES.get(mode, mode))
+            self.confirmed += 1
+            self.fail_streak[ident] = 0
+            self.last[ident] = self.now()
+            self._save_state()
+            log.info("buff '%s' (%s) %s e conferido pelo aviso do jogo", name, key,
+                     "renovado" if result == "renovado" else "ativado")
+            return result
         self.failed += 1
-        self.last[self.ident(b)] = self.now() - max(0.0, float(b.get("interval_min", 90.0)) * 60.0 - 120.0)
-        log.warning("buff '%s' (%s): o aviso continuou na tela depois de %s — tento de novo em 2 min",
-                    name, key, confirm_key)
+        streak = self.fail_streak.get(ident, 0) + 1
+        self.fail_streak[ident] = streak
+        if streak >= 2 and self.good_mode:
+            # outros buffs com Alt funcionam por esse jeito, mas este nunca mostra o aviso: é uma habilidade
+            # (ex.: do Tamer) cadastrada como 'aviso'. Passa a só apertar — sem travar o farm conferindo.
+            b["tipo"] = "simples"
+            self.fail_streak[ident] = 0
+            self.last[ident] = self.now()
+            self._save_state()
+            log.warning("buff '%s' (%s): nunca mostra o aviso 'Same Buff' — passei para o tipo 'simples' (só "
+                        "aperta). Salve a configuração para manter", name, key)
+            return "aplicado"
+        wait_min = 2 if streak == 1 else 10
+        self._retry_soon(b, wait_min * 60.0)
+        log.warning("buff '%s' (%s) NÃO ativou: o jogo não reagiu ao atalho por nenhum jeito (%s). Tento de novo "
+                    "em %d min. Dicas: deixe o jogo em primeiro plano (o teclado do sistema costuma funcionar) "
+                    "ou coloque o buff num atalho sem Alt; confira também a imagem do aviso na aba Buffs",
+                    name, key, "; ".join(tried), wait_min)
         return "falhou"
+
+    def _retry_soon(self, b: dict, seconds: float) -> None:
+        interval = float(b.get("interval_min", 90.0)) * 60.0
+        self.last[self.ident(b)] = self.now() - max(0.0, interval - seconds)
 
     def run_due(self) -> int:
         n = 0

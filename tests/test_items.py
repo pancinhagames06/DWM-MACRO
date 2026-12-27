@@ -129,3 +129,19 @@ def test_more_urgent_hp_item_fires_while_first_is_being_checked(cfg):
     im.check(g.grab(), 1.0)
     assert im.check(g.grab(), 1.1) == ["Poção forte"]   # não espera a conferência do chocolate
     assert [k for k, d in inp.events if d] == ["0", "8"]
+
+
+def test_low_bar_reading_is_valid_and_triggers_item():
+    """DS 8%: a cor ocupa menos de 5% da região, mas o pedaço cheio começa na esquerda — é leitura boa
+    (antes virava 'barra vazia/coberta' e o item de DS nunca era usado)."""
+    import numpy as np
+    from dmo_macro.vision.bars import BarReader
+    cfg = {"roi": [0.0, 0.0, 1.0, 1.0], "colors": ["#01b4ff"], "tolerance": 30, "min_pixels_pct": 5.0,
+           "min_confidence": 0.5}
+    f = np.zeros((10, 200, 3), np.uint8)
+    f[3:7, 0:16] = (255, 180, 1)                       # BGR do #01b4ff, 8% da largura, 40% da altura
+    r = BarReader(cfg).read(f)
+    assert r.ok and 6 <= r.pct <= 10, r.detail
+    f2 = np.zeros((10, 200, 3), np.uint8)
+    f2[3:7, 120:126] = (255, 180, 1)                  # mancha solta no meio: continua não confiável
+    assert not BarReader(cfg).read(f2).ok

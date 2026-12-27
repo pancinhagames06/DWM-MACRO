@@ -46,6 +46,11 @@ class ItemManager:
     states: list = field(init=False)
     last_global: float = field(init=False, default=-1e9)
     last_readings: dict = field(init=False, default_factory=dict)
+    # dungeon: o dano chega junto com a cura e a barra parece não subir — nunca desativa a regra por isso
+    keep_trying: bool = field(init=False, default=False)
+    # leitura confiável mais recente de cada barra (para descartar "picos" falsos)
+    trusted: dict = field(init=False, default_factory=dict)
+    spikes: dict = field(init=False, default_factory=dict)
 
     def __post_init__(self):
         self.readers = {"hp": BarReader(self.bars_cfg["digimon_hp"]), "ds": BarReader(self.bars_cfg["digimon_ds"])}
@@ -66,7 +71,7 @@ class ItemManager:
         if not active:
             return []
         needed = {r["bar"] for r, _ in active}
-        readings: dict[str, BarReading] = {b: self.readers[b].read(frame) for b in needed}
+        readings: dict[str, BarReading] = {b: self._filter(b, self.readers[b].read(frame), now) for b in needed}
         self.last_readings = readings
         self._verify(readings, now)
 
@@ -81,7 +86,7 @@ class ItemManager:
         for r, s in sorted(active, key=lambda rs: float(rs[0]["below_pct"])):
             rd = readings[r["bar"]]
             if not rd.ok:
-                s.streak = 0
+                # leitura ruim (barra piscando, efeito na frente): ignora, sem zerar a contagem
                 continue
             s.streak = s.streak + 1 if rd.pct < float(r["below_pct"]) else 0
             if s.streak < int(self.cfg.get("confirm_readings", 2)):
@@ -96,6 +101,24 @@ class ItemManager:
             busy[r["bar"]] = min(busy.get(r["bar"], 1e9), float(r["below_pct"]))
             used.append(r.get("name", r["key"]))
         return used
+
+    def _filter(self, bar: str, rd: BarReading, now: float) -> BarReading:
+        """Descarta picos falsos: com HP baixo o jogo pisca o quadro do Digimon e a barra é lida quase cheia
+        (ex.: 14% → 99% → 14%). Um salto grande para cima sem item usado há pouco só vale se repetir."""
+        if not rd.ok:
+            return rd
+        last = self.trusted.get(bar)
+        jump = float(self.cfg.get("spike_jump_pct", 35.0))
+        recent_item = any(now - st.last_use < float(self.cfg.get("verify_after_s", 2.5)) + 2.0
+                          for r, st in zip(self.rules, self.states) if r.get("bar") == bar)
+        if last is not None and now - last[0] < 3.0 and rd.pct - last[1] > jump and not recent_item:
+            n = self.spikes.get(bar, 0) + 1
+            self.spikes[bar] = n
+            if n < int(self.cfg.get("spike_confirm", 3)):
+                return BarReading(rd.pct, rd.confidence, rd.pixel_pct, False, f"pico ignorado ({rd.pct:.0f}%)")
+        self.spikes[bar] = 0
+        self.trusted[bar] = (now, rd.pct)
+        return rd
 
     def _use(self, r, s: RuleState, rd: BarReading, now: float) -> None:
         log.info("usando item '%s' (%s): %s do Digimon em %.0f%% < %.0f%%",
@@ -127,7 +150,7 @@ class ItemManager:
                 log.warning("item '%s' sem efeito visível (%s %.0f%% → %.0f%%) — %d/%d", r.get("name"),
                             BAR_NAMES[r["bar"]], s.pending_before, rd.pct, s.ineffective,
                             int(self.cfg.get("max_ineffective", 3)))
-                if s.ineffective >= int(self.cfg.get("max_ineffective", 3)):
+                if s.ineffective >= int(self.cfg.get("max_ineffective", 3)) and not self.keep_trying:
                     s.disabled = True
                     log.error("regra de item '%s' DESATIVADA: sem efeito %d vezes seguidas (item acabou, "
                               "atalho errado ou o jogo não recebeu a tecla)", r.get("name"), s.ineffective)

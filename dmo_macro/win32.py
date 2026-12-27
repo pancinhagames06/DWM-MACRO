@@ -26,6 +26,11 @@ for _c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
     VK[_c] = ord(_c)
 for _i in range(1, 13):
     VK[f"F{_i}"] = 0x6F + _i
+VK.update({"[": 0xDB, "]": 0xDD, "\\": 0xDC, ";": 0xBA, "'": 0xDE, ",": 0xBC, ".": 0xBE, "/": 0xBF,
+           "`": 0xC0, "-": 0xBD, "=": 0xBB})
+for _i in range(10):
+    VK[f"NUM{_i}"] = 0x60 + _i
+VK.update({"NUMPLUS": 0x6B, "NUMMINUS": 0x6D, "NUM*": 0x6A, "NUM/": 0x6F})
 EXTENDED_VKS = {0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x24, 0x23, 0x21, 0x22}
 MODIFIERS = ("CTRL", "ALT", "SHIFT")
 _ALIASES = {"CONTROL": "CTRL", "MENU": "ALT", "ESCAPE": "ESC", "RETURN": "ENTER", "PGUP": "PAGEUP",
@@ -101,6 +106,12 @@ if IS_WINDOWS:
     user32.GetAsyncKeyState.restype = ctypes.c_short
     user32.FlashWindowEx.argtypes = [ctypes.c_void_p]
     user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    user32.GetKeyboardState.argtypes = [ctypes.POINTER(ctypes.c_ubyte)]
+    user32.SetKeyboardState.argtypes = [ctypes.POINTER(ctypes.c_ubyte)]
     user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
 
     gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
@@ -340,6 +351,59 @@ def send_key(vk: int, down: bool) -> bool:
     return user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT)) == 1
 
 
+MOD_SIDE = {"ALT": (0xA4,), "CTRL": (0xA2,), "SHIFT": (0xA0,)}   # VK_LMENU, VK_LCONTROL, VK_LSHIFT
+
+
+def post_combo_with_state(hwnd: int, mods: list[str], key: str, hold_s: float = 0.05) -> bool:
+    """Atalho com modificador (ex.: ALT+8) por mensagens, com o estado do teclado do jogo marcado como
+    "Alt apertado" durante o envio. Jogos que conferem o Alt com GetKeyState (e não pela mensagem)
+    só reconhecem o atalho assim. Não mexe no teclado real nem no foco."""
+    import time as _t
+    _require_windows()
+    tid_game = user32.GetWindowThreadProcessId(hwnd, None)
+    tid_me = kernel32.GetCurrentThreadId()
+    attached = bool(tid_game) and tid_game != tid_me and bool(user32.AttachThreadInput(tid_me, tid_game, True))
+    state = (ctypes.c_ubyte * 256)()
+    try:
+        user32.GetKeyboardState(state)
+        old = bytes(state)
+        mod_vks = [VK[m] for m in mods] + [v for m in mods for v in MOD_SIDE.get(m, ())]
+        for v in mod_vks:
+            state[v] |= 0x80
+        user32.SetKeyboardState(state)
+        alt = "ALT" in mods
+        ok = True
+        for m in mods:
+            ok = post_key(hwnd, VK[m], True, sync=True) and ok
+        ok = post_key(hwnd, vk_code(key), True, alt_held=alt, sync=True) and ok
+        _t.sleep(hold_s)
+        ok = post_key(hwnd, vk_code(key), False, alt_held=alt, sync=True) and ok
+        for m in reversed(mods):
+            ok = post_key(hwnd, VK[m], False, sync=True) and ok
+        return bool(ok)
+    finally:
+        restore = (ctypes.c_ubyte * 256).from_buffer_copy(old) if "old" in locals() else None
+        if restore is not None:
+            user32.SetKeyboardState(restore)
+        if attached:
+            user32.AttachThreadInput(tid_me, tid_game, False)
+
+
+def send_combo(mods: list[str], key: str, hold_s: float = 0.05) -> bool:
+    """Atalho pelo teclado do sistema (SendInput): igual a apertar de verdade. Só com o jogo em foco."""
+    import time as _t
+    _require_windows()
+    ok = True
+    for m in mods:
+        ok = send_key(VK[m], True) and ok
+    ok = send_key(vk_code(key), True) and ok
+    _t.sleep(hold_s)
+    ok = send_key(vk_code(key), False) and ok
+    for m in reversed(mods):
+        ok = send_key(VK[m], False) and ok
+    return ok
+
+
 # ------------------------------------------------------------------ mouse
 WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON = 0x0200, 0x0201, 0x0202, 0x0001
 INPUT_MOUSE = 0
@@ -356,6 +420,94 @@ def post_click(hwnd: int, x: int, y: int, sync: bool = False, hold_s: float = 0.
     _t.sleep(hold_s)
     ok = _deliver(hwnd, WM_LBUTTONUP, 0, lp, sync) and ok
     return bool(ok)
+
+
+WM_MOUSEWHEEL, MOUSEEVENTF_WHEEL, WHEEL_DELTA = 0x020A, 0x0800, 120
+WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON = 0x0204, 0x0205, 0x0002
+MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP = 0x0001, 0x0008, 0x0010
+
+
+def post_right_drag(hwnd: int, x: int, y: int, dx: int, dy: int, steps: int = 12, step_s: float = 0.02,
+                    sync: bool = False) -> bool:
+    """Arrasta com o botão direito por mensagens (gira a câmera). Não move o cursor real."""
+    import time as _t
+    _require_windows()
+
+    def lp(px, py):
+        return (int(py) & 0xFFFF) << 16 | (int(px) & 0xFFFF)
+    ok = _deliver(hwnd, WM_MOUSEMOVE, 0, lp(x, y), sync)
+    ok = _deliver(hwnd, WM_RBUTTONDOWN, MK_RBUTTON, lp(x, y), sync) and ok
+    for i in range(1, steps + 1):
+        _t.sleep(step_s)
+        ok = _deliver(hwnd, WM_MOUSEMOVE, MK_RBUTTON, lp(x + dx * i / steps, y + dy * i / steps), sync) and ok
+    ok = _deliver(hwnd, WM_RBUTTONUP, 0, lp(x + dx, y + dy), sync) and ok
+    return bool(ok)
+
+
+def send_right_drag(hwnd: int, x: int, y: int, dx: int, dy: int, steps: int = 12, step_s: float = 0.02) -> bool:
+    """Arrasta com o botão direito pelo mouse do sistema (SendInput, movimento relativo — é o que a câmera
+    da maioria dos jogos lê). Só com o jogo em primeiro plano; o cursor volta para onde estava."""
+    import time as _t
+    _require_windows()
+    ox, oy = client_origin(hwnd)
+    old = wintypes.POINT()
+    user32.GetCursorPos(ctypes.byref(old))
+    user32.SetCursorPos(ox + int(x), oy + int(y))
+    _t.sleep(0.03)
+
+    def mouse(flags, mx=0, my=0):
+        inp = INPUT(type=INPUT_MOUSE)
+        inp.u.mi = MOUSEINPUT(dx=int(mx), dy=int(my), mouseData=0, dwFlags=flags, time=0, dwExtraInfo=0)
+        return user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT)) == 1
+    ok = mouse(MOUSEEVENTF_RIGHTDOWN)
+    try:
+        done_x = done_y = 0
+        for i in range(1, steps + 1):
+            _t.sleep(step_s)
+            tx, ty = round(dx * i / steps), round(dy * i / steps)
+            ok = mouse(MOUSEEVENTF_MOVE, tx - done_x, ty - done_y) and ok
+            done_x, done_y = tx, ty
+    finally:
+        _t.sleep(step_s)
+        ok = mouse(MOUSEEVENTF_RIGHTUP) and ok
+        user32.SetCursorPos(old.x, old.y)
+    return ok
+
+
+def post_wheel(hwnd: int, x: int, y: int, notches: int, sync: bool = False) -> bool:
+    """Rodinha do mouse por mensagem (negativo = afasta a câmera). Não move o cursor real.
+    WM_MOUSEWHEEL leva a posição em coordenadas de tela."""
+    _require_windows()
+    ox, oy = client_origin(hwnd)
+    sx, sy = ox + int(x), oy + int(y)
+    lp = (int(sy) & 0xFFFF) << 16 | (int(sx) & 0xFFFF)
+    step = WHEEL_DELTA if notches > 0 else -WHEEL_DELTA
+    ok = True
+    for _ in range(abs(int(notches))):
+        wp = (step & 0xFFFF) << 16
+        ok = _deliver(hwnd, WM_MOUSEWHEEL, wp, lp, sync) and ok
+    return bool(ok)
+
+
+def send_wheel(hwnd: int, x: int, y: int, notches: int) -> bool:
+    """Rodinha do sistema (SendInput) com o cursor sobre o jogo; o cursor volta para onde estava."""
+    import time as _t
+    _require_windows()
+    ox, oy = client_origin(hwnd)
+    old = wintypes.POINT()
+    user32.GetCursorPos(ctypes.byref(old))
+    user32.SetCursorPos(ox + int(x), oy + int(y))
+    _t.sleep(0.03)
+    ok = True
+    step = WHEEL_DELTA if notches > 0 else -WHEEL_DELTA
+    for _ in range(abs(int(notches))):
+        inp = INPUT(type=INPUT_MOUSE)
+        inp.u.mi = MOUSEINPUT(dx=0, dy=0, mouseData=ctypes.c_ulong(step & 0xFFFFFFFF).value,
+                              dwFlags=MOUSEEVENTF_WHEEL, time=0, dwExtraInfo=0)
+        ok = user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT)) == 1 and ok
+        _t.sleep(0.03)
+    user32.SetCursorPos(old.x, old.y)
+    return ok
 
 
 def send_click(hwnd: int, x: int, y: int, hold_s: float = 0.05) -> bool:

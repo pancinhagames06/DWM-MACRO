@@ -8,6 +8,7 @@ erro e parada.
 """
 from __future__ import annotations
 
+import math
 import threading
 import time
 from dataclasses import dataclass, field
@@ -28,6 +29,8 @@ from .logging_setup import get_logger
 from .navigation import PatrolPlanner, PositionEstimator
 from .buffs import BuffManager
 from .logging_setup import session_dir
+from .mechanics import MechanicsDetector, escape_vector, keys_for
+from .blackbox import BlackBox, RecordingProxy
 from .vision.button import ButtonFinder
 from .vision.debug import annotate
 from .vision.hp import HPMonitor
@@ -141,8 +144,15 @@ class FarmBot:
                  on_init: Callable[[], None] | None = None, focus_fn: Callable[[], bool] | None = None):
         self.cfg = cfg
         self.source = source
-        self.inp = inp
         self.clock = clock
+        # caixa-preta: últimos segundos de tela + decisões, salvos em volta de desvios/quedas de HP/morte
+        self.blackbox = BlackBox(cfg.logging.get("blackbox"), clock.now,
+                                 lambda: session_dir("caixa_preta", cfg.logging.dir))
+        bb_on = self.blackbox.enabled and (bool(cfg.dungeon.get("enabled")) or
+                                          not self.blackbox.cfg.get("only_dungeon", True))
+        self.blackbox.cfg["enabled"] = bb_on
+        inp = RecordingProxy(inp, self.blackbox, clock.now)     # também guarda quando cada tecla foi apertada
+        self.inp = inp
         self.control = control or ControlFlags()
         self.on_init = on_init
         self.focus_fn = focus_fn
@@ -158,6 +168,7 @@ class FarmBot:
         self.validator = TargetValidator(cfg.target_panel, cfg.target_profiles)
         self.hp = HPMonitor(cfg.hp, cfg.bars.digimon_hp)
         self.items = ItemManager(cfg["items"], cfg.bars, inp, self.wait, cfg.input.get("key_press_duration_s", 0.05))
+        self.items.keep_trying = bool(cfg.dungeon.get("enabled")) and not cfg.dungeon.get("items_can_disable", False)
         self.buffs = BuffManager(cfg.get("buffs"), inp, self.wait, self.clock.now, self._grab_plain,
                                  cfg.input.get("key_press_duration_s", 0.05))
         self.last_buff_check = -1e9
@@ -205,6 +216,15 @@ class FarmBot:
         self.captcha_history: list[CaptchaInfo] = []
         self._captcha_last_check = -1e9
         self._captcha_streak = 0
+        # CAPTCHA em segundo plano só com o relógio real (no simulador tudo roda em sequência)
+        from .clock import RealClock
+        self._captcha_async = isinstance(self.clock, RealClock) and bool(cfg.captcha.get("background", True))
+        self._captcha_busy = threading.Event()
+        self._captcha_frame = None
+        self._captcha_result = None
+        self._captcha_quit = False
+        if self._captcha_async:
+            threading.Thread(target=self._captcha_worker, name="captcha", daemon=True).start()
         self._captcha_gone = 0
         self.stats["captchas"] = 0
         self.stats["skills_used"] = 0
@@ -224,6 +244,15 @@ class FarmBot:
         self.dg_load_start = 0.0
         self.dg_run_times: list[float] = []
         self.dg_doubt_frames = 0
+        self.dg_prep_pending = True
+        self.free_roam = False          # câmera livre do jogo ligada (o macro acompanha pelo que ele apertou)
+        self.dg_cam_done = False
+        self.mech = MechanicsDetector(dict(cfg.dungeon.get("mechanics") or {}))
+        self.mech_last_t = -1e9
+        self.last_skill_t = -1e9
+        self._mech_reset_run()
+        for k in ("mech_dodges", "mech_dodge_s", "mech_greens", "dungeon_preps"):
+            self.stats[k] = 0
         self.debug_saved = 0
         self.dg_idle_since = 0.0
         self.last_valid_t = -1e9
@@ -289,10 +318,12 @@ class FarmBot:
         if (oc.get("charset", ""), oc.get("upscale", 3.0), bool(oc.get("beta"))) != \
                 (self.ocr.charset, self.ocr.upscale, self.ocr.beta):
             self.ocr = OcrEngine(oc.get("charset", ""), oc.get("upscale", 3.0), beta=bool(oc.get("beta", False)))
+        self.mech = MechanicsDetector(dict(cfg.dungeon.get("mechanics") or {}))
         # itens: preserva recarga/verificação de regras que continuam iguais (mesma barra e atalho)
         old_items = self.items
         self.items = ItemManager(cfg["items"], cfg.bars, self.inp, self.wait,
                                  cfg.input.get("key_press_duration_s", 0.05))
+        self.items.keep_trying = bool(cfg.dungeon.get("enabled")) and not cfg.dungeon.get("items_can_disable", False)
         self.items.last_global = old_items.last_global
         prev = {(r.get("bar"), str(r.get("key")).upper()): st for r, st in zip(old_items.rules, old_items.states)}
         for i, r in enumerate(self.items.rules):
@@ -349,7 +380,13 @@ class FarmBot:
                             "buffs desligados (sem ela o Enter abriria o chat). Capture-a na aba Buffs",
                             self.buffs.cfg.get("confirm_template"))
             return False
-        n = self.buffs.run_due()
+        try:
+            n = self.buffs.run_due()
+        except CaptchaDetected:
+            raise
+        except Exception as exc:   # um buff nunca derruba o farm
+            log.warning("buffs: erro ao renovar (%s) — sigo o farm e tento de novo depois", exc)
+            n = 0
         self.stats["buffs_used"] = self.buffs.used
         self.stats["buffs_renewed"] = self.buffs.confirmed
         if n:
@@ -427,6 +464,8 @@ class FarmBot:
                 if detect:
                     self._check_captcha(frame)
                     self._use_items(frame)
+                if self.blackbox.enabled:
+                    self.blackbox.add(frame, self._bb_meta())
                 return frame
             except CaptureError as exc:
                 self.capture_failures += 1
@@ -446,10 +485,38 @@ class FarmBot:
         if self.state in (State.CAPTCHA_DETECTED, State.STOPPED):
             return
         now = self.clock.now()
+        if self._captcha_async:
+            # a busca (~50 ms) roda numa thread à parte: o laço de combate não espera por ela
+            res = self._captcha_result
+            if res is not None:
+                self._captcha_result = None
+                self._captcha_handle(*res)
+            if now - self._captcha_last_check >= float(cc.get("check_interval_s", 0.5)) and \
+                    not self._captcha_busy.is_set():
+                self._captcha_last_check = now
+                self._captcha_frame = frame
+                self._captcha_busy.set()
+            return
         if now - self._captcha_last_check < float(cc.get("check_interval_s", 0.5)):
             return
         self._captcha_last_check = now
-        m = self.captcha_detector.detect(frame)
+        self._captcha_handle(frame, self.captcha_detector.detect(frame))
+
+    def _captcha_worker(self) -> None:
+        while not self._captcha_quit:
+            if not self._captcha_busy.wait(0.5):
+                continue
+            frame = self._captcha_frame
+            try:
+                m = self.captcha_detector.detect(frame)
+                self._captcha_result = (frame, m)
+            except Exception as exc:   # nunca derruba o farm
+                log.debug("busca de CAPTCHA falhou: %s", exc)
+            finally:
+                self._captcha_busy.clear()
+
+    def _captcha_handle(self, frame: np.ndarray, m) -> None:
+        cc = self.cfg.captcha
         if not m.found:
             if self._captcha_streak:
                 log.info("possível CAPTCHA não confirmado (%s)", m.detail)
@@ -573,6 +640,23 @@ class FarmBot:
             log.warning("retomada recusada: %s", info.message)
         self.clock.sleep(0.25)
 
+    def _bb_meta(self) -> dict:
+        """O que o macro 'pensa' agora (vai junto de cada quadro da caixa-preta)."""
+        now = self.clock.now()
+        r = self.items.last_readings.get("hp")
+        v = getattr(self, "mech_last_view", None)
+        meta = {"estado": self.state.name, "hp": round(r.pct, 1) if r is not None and r.ok else None,
+                "alvo_hp": round(self.last_target_hp * 100, 1),
+                "sem_bater_s": round(max(0.0, self.mech_hold_until - now), 2)}
+        if v is not None and now - getattr(self, "mech_last_view_t", -1e9) < 1.0:
+            meta["bolinha"] = list(v.marker) if v.marker else None
+            meta["bolinha_vista"] = bool(v.found)
+            meta["perigos"] = [{"tipo": z.kind, "pontos": round(z.score, 1),
+                                "centro": [int(z.center[0]), int(z.center[1])]} for z in v.dangers]
+            if v.greens:
+                meta["verdes"] = len(v.greens)
+        return meta
+
     def _use_items(self, frame: np.ndarray) -> None:
         if self.state in (State.PAUSED, State.ERROR, State.STOPPED, State.INITIALIZING,
                           State.DUNGEON_REENTER, State.DUNGEON_LOADING):
@@ -673,7 +757,7 @@ class FarmBot:
 
     def run(self, max_time: float | None = None, until: Callable[["FarmBot"], bool] | None = None) -> None:
         start = self.clock.now()
-        log.info("farm iniciado (backend de entrada: %s)", type(self.inp).__name__)
+        log.info("farm iniciado (backend de entrada: %s)", type(getattr(self.inp, "_inner", self.inp)).__name__)
         try:
             while self.state != State.STOPPED:
                 if max_time is not None and self.clock.now() - start >= max_time:
@@ -684,6 +768,19 @@ class FarmBot:
                     break
                 self.step()
         finally:
+            self._captcha_quit = True
+            try:
+                self.blackbox.flush_now()
+            except Exception:
+                pass
+            if self.free_roam:
+                # deixa a câmera normal: na próxima vez o macro começa sabendo que ela está desligada
+                try:
+                    self._press_any(str(self._fr_cfg().get("toggle_key", "[")))
+                    self.free_roam = self.mech.free_roam = False
+                    log.info("câmera livre desligada (macro parado)")
+                except Exception:
+                    pass
             released = self.inp.release_all()
             log.info("farm encerrado | teclas soltas no encerramento: %s | estatísticas: %s",
                      released or "nenhuma", self.stats)
@@ -822,6 +919,7 @@ class FarmBot:
                 self.last_attack_t = -1e9
                 self.hp.reset_baseline()
                 self.stats["combats"] += 1
+                self.skills.new_combat()
                 self.transition(State.ATTACKING, f"alvo validado (conf {ts.confidence:.2f})")
                 return
             self.stats["tab_invalid"] += 1
@@ -842,7 +940,11 @@ class FarmBot:
         now = self.clock.now()
         basic_due = now - self.last_attack_t >= t.attack_interval_s
         skill_ready = self.skills.enabled and self.skills.next_ready_in(now) <= 0
-        if (basic_due or skill_ready) and self._attack_press(allow_basic=basic_due):
+        # sem bater: dentro/indo para o círculo verde, ou logo depois de desviar (apertar 1 faz o Digimon
+        # voltar correndo para o chefe — e para dentro do círculo de perigo)
+        busy = self.dungeon and (self.mech_in_green or (self.mech_phase and now - self.mech_green_last < 1.0)
+                                 or now < self.mech_hold_until)
+        if (basic_due or skill_ready) and not busy and self._attack_press(allow_basic=basic_due):
             self.last_attack_t = self.clock.now()
 
         self.wait(t.combat_poll_s)
@@ -852,6 +954,8 @@ class FarmBot:
         self._verify_skills(frame, now)
         ts = self.validator.read(frame)
         if self.dungeon and self._dungeon_combat_checks(frame, now):
+            return
+        if self.dungeon and self._mechanics(frame, ts, now):
             return
         if ts.valid:
             self.target_lost_frames = 0
@@ -928,6 +1032,7 @@ class FarmBot:
         self.inp.tap(choice.key, self.wait, self.cfg.input.get("key_press_duration_s", 0.05))
         self.skills.used(choice, self.clock.now(), ds)
         if choice.is_skill:
+            self.last_skill_t = self.clock.now()
             self.stats["skills_used"] += 1
             log.info("habilidade '%s' (%s) — %s", choice.name, choice.key, choice.reason)
         else:
@@ -1027,8 +1132,14 @@ class FarmBot:
         log.debug("HP bruto=%.1f%% suavizado=%.1f%% conf=%.2f queda=%.1f → %s",
                   last.raw_pct if last else -1, ev.smoothed_pct, last.confidence if last else 0, ev.drop_pct, ev.event)
         hc = self.cfg.hp
-        if self.dungeon and (ev.event == "drop" or (ev.event == "low" and hc.on_low == "switch_target")):
-            # trocar de alvo não faz sentido contra um chefe: os itens de HP cuidam disso
+        low_keep = ev.event == "low" and (hc.on_low == "switch_target"
+                                          or not self.cfg.dungeon.get("pause_on_low_hp", False))
+        if self.dungeon and (ev.event == "drop" or low_keep):
+            # trocar de alvo não faz sentido contra um chefe, e pausar no meio da luta perde a dungeon
+            # (o tempo continua correndo): os itens de HP cuidam disso
+            if ev.event == "low" and now - getattr(self, "_dg_low_warn_t", -1e9) > 10:
+                self._dg_low_warn_t = now
+                log.warning("dungeon: HP baixo (%s) — continuando; os itens de HP cuidam", ev.detail)
             self.transition(State.ATTACKING, f"dungeon: {ev.event} de HP ignorado ({ev.detail})", quiet=True)
             return
         if ev.event == "low" and hc.on_low != "ignore":
@@ -1189,6 +1300,7 @@ class FarmBot:
 
     def _engage_present_target(self, ts, why: str) -> None:
         """Já há um chefe selecionado na tela: entra em combate sem apertar TAB (o TAB trocaria de alvo)."""
+        self.dg_engaged = True
         now = self.clock.now()
         self.target_validated = True
         self.combat_start_t = now
@@ -1203,6 +1315,7 @@ class FarmBot:
         self.last_activity_t = now
         self.hp.reset_baseline()
         self.stats["combats"] += 1
+        self.skills.new_combat()
         self.transition(State.ATTACKING, why)
 
     def _dungeon_button(self, frame: np.ndarray, now: float, every: float, fast_only: bool = False) -> bool:
@@ -1240,6 +1353,15 @@ class FarmBot:
         self.hp.read(frame, now)
         if self._dungeon_button(frame, now, float(r.get("check_every_s", 0.5))):
             return
+        if self.dg_prep_pending:
+            self.dg_prep_pending = False
+            fr = self._fr_cfg()
+            if self.free_roam and fr.get("exit_on_reenter", True):
+                # depois do Re-Enter a câmera livre fica presa onde o Digimon nasce: volta para a câmera
+                # normal (segue o Digimon) e liga de novo perto do chefe
+                self._free_roam_toggle(False, "nova entrada na dungeon")
+            if self._dungeon_prep(frame):
+                return
         has_img = self._reenter_finder().ready
         bosses = int(dg.bosses)
         done = self.dg_kills >= bosses
@@ -1274,6 +1396,11 @@ class FarmBot:
             may_walk = self.dg_kills == 0 or since_kill >= float(dg.next_boss_wait_s)
         if self.dg_walk_steps >= int(dg.max_walk_steps):
             may_walk = False   # já andou o máximo: fica no lugar fazendo TAB (sem pausar)
+        if getattr(self, "dg_engaged", False) and not done and (dg.get("mechanics") or {}).get("enabled") \
+                and dg.get("no_walk_after_engage", True):
+            # chefe de mecânicas (ex.: Vikaralamon): se a seleção caiu no meio da luta (pulo, efeito na
+            # frente do painel), andar para frente leva o Digimon para dentro do ataque — só TAB no lugar
+            may_walk = False
         if not self.dg_tabbed or not may_walk:
             if now - self.last_probe_t < float(dg.probe_s) and (self.dg_tabbed or not may_walk):
                 self.wait(self.cfg.timing.loop_interval_s)
@@ -1291,12 +1418,534 @@ class FarmBot:
         self.stats["dungeon_walk_steps"] += 1
         log.info("dungeon: chefe fora do alcance do TAB — andando para frente (%s) por %.1fs (passo %d/%d)",
                  key, float(dg.walk_step_s), self.dg_walk_steps, int(dg.max_walk_steps))
+        found = None
         self.inp.key_down(key)
         try:
-            self.wait(float(dg.walk_step_s))
+            # TAB durante a caminhada: pega o chefe assim que ele entra no alcance, sem parar de andar
+            end = self.clock.now() + float(dg.walk_step_s)
+            every = float(dg.get("walk_tab_s", 0.4))
+            if every <= 0:
+                self.wait(float(dg.walk_step_s))
+            while every > 0 and self.clock.now() < end:
+                self.wait(min(every, max(0.0, end - self.clock.now())))
+                if self.clock.now() >= end - 1e-6 and every > 0:
+                    break
+                self.inp.tap(self.keys["target"], self.wait, self.cfg.input.get("key_press_duration_s", 0.05))
+                self.stats["tabs"] += 1
+                self.wait(self.cfg.timing.after_tab_s)
+                ts = self.validator.read(self.grab())
+                if ts.valid:
+                    found = ts
+                    break
         finally:
             self.inp.key_up(key)
+        if found is not None:
+            self.stats["tab_valid"] += 1
+            self._engage_present_target(found, "dungeon: chefe pego pelo TAB durante a caminhada")
+            return
         self.wait(0.15)
+
+    # ------------------------------------------------------------ preparação da entrada
+    def _press_any(self, key: str) -> bool:
+        dur = self.cfg.input.get("key_press_duration_s", 0.05)
+        try:
+            if "+" in key:
+                modes = self.inp.combo_modes()
+                self.inp.tap_combo(key, modes[0] if modes else "estado", self.wait, dur)
+            else:
+                self.inp.tap(key, self.wait, dur)
+            return True
+        except InputError as exc:
+            log.warning("dungeon: não consegui apertar %s (%s)", key, exc)
+            return False
+
+    def _dungeon_prep(self, frame: np.ndarray) -> bool:
+        """Cura se preciso e aperta os atalhos de buff antes do 1º chefe. Retorna se apertou algo."""
+        m = self.cfg.dungeon.get("mechanics") or {}
+        if m.get("enabled") and (m.get("camera") or {}).get("on_prep", True):
+            self._camera_zoom_out(frame, "início da dungeon")
+        p = self.cfg.dungeon.get("prep") or {}
+        if not p.get("enabled"):
+            return False
+        did = []
+        below = float(p.get("heal_below_pct", 0) or 0)
+        if below > 0:
+            r = self.items.readers["hp"].read(frame)
+            key = str(p.get("heal_key") or "")
+            if not key:
+                key = next((str(x.get("key")) for x in self.items.rules
+                            if x.get("bar") == "hp" and x.get("enabled", True) and x.get("key")), "")
+            if r.ok and r.pct < below and key and self._press_any(key):
+                did.append(f"cura {key} (HP {r.pct:.0f}%)")
+                self.wait(float(p.get("gap_s", 0.8)))
+        for k in p.get("keys") or []:
+            if self._press_any(str(k)):
+                did.append(str(k))
+                self.wait(float(p.get("gap_s", 0.8)))
+        if did:
+            self.stats["dungeon_preps"] += 1
+            log.info("dungeon: preparação — %s", ", ".join(did))
+        return bool(did)
+
+    # ------------------------------------------------------------ mecânicas do chefe
+    def _mech_reset_run(self) -> None:
+        self.mech_phase = False
+        self.mech_phase_done = False
+        self.mech_phase_t = 0.0
+        self.mech_greens_done = 0
+        self.mech_in_green = False
+        self.mech_in_green_t = 0.0
+        self.mech_green_last = -1e9
+        self.mech_strong_used = False
+        self.mech_no_marker = 0
+        self.mech_burst = False
+        self.mech_hold_until = -1e9
+        self.mech_hold_cap = -1e9
+        self.mech_first_t = -1e9
+        self.mech_hold_profiles = []
+        self.mech_separated = False
+        self.mech_seen = 0
+
+    def _mech_keys(self, vec) -> list[str]:
+        mk = (self.cfg.dungeon.get("mechanics") or {}).get("move_keys") or {}
+        names = {"W": mk.get("up", "W"), "S": mk.get("down", "S"), "A": mk.get("left", "A"), "D": mk.get("right", "D")}
+        return [names[k] for k in keys_for(vec)]
+
+    def _hold(self, keys: list[str], held: set[str]) -> set[str]:
+        for k in list(held - set(keys)):
+            self.inp.key_up(k)
+        for k in keys:
+            if k not in held:
+                self.inp.key_down(k)
+        return set(keys)
+
+    def _mechanics(self, frame: np.ndarray, ts, now: float) -> bool:
+        """Desvio dos círculos e fase dos círculos verdes. Retorna True se agiu neste quadro (não bate)."""
+        m = self.cfg.dungeon.get("mechanics") or {}
+        if not m.get("enabled"):
+            return False
+        self.dg_engaged = True
+        fr = self._fr_cfg()
+        if fr.get("enabled") and not self.dg_cam_done and \
+                now - self.combat_start_t >= float(fr.get("setup_after_s", 1.0)):
+            self._free_roam_setup(frame)
+            return True
+        if now - self.mech_last_t < float(m.get("check_every_s", 0.15)):
+            return self.mech_in_green      # dentro do círculo verde: não sai batendo
+        self.mech_last_t = now
+        gp = m.get("green_phase") or {}
+        if gp.get("enabled", True) and not self.mech_phase and not self.mech_phase_done and ts.valid and \
+                ts.hp_fraction * 100 <= float(gp.get("boss_hp_pct", 10.0)):
+            self.mech_phase, self.mech_phase_t = True, now
+            log.info("chefe com %.0f%% de HP — procurando os círculos verdes", ts.hp_fraction * 100)
+            self.mech_green_warned = False
+            if (m.get("camera") or {}).get("on_green_phase", True):
+                self._camera_zoom_out(frame, "fase dos círculos verdes")
+        sep = m.get("separate") or {}
+        if sep.get("enabled", False) and not self.mech_separated and \
+                now - self.combat_start_t >= float(sep.get("after_s", 1.5)):
+            # no começo a bolinha do Digimon fica dentro do círculo vermelho do Tamer e não dá para ver:
+            # o Tamer dá uns passos para trás/para o lado; o Digimon continua no chefe
+            self.mech_separated = True
+            key = str(sep.get("key", "S"))
+            try:
+                self.inp.key_down(key)
+                self.wait(float(sep.get("hold_s", 0.6)))
+            finally:
+                self.inp.key_up(key)
+            self.mech.last_marker = None
+            self._attack_press(allow_basic=True)      # o Digimon volta a bater; o Tamer fica onde parou
+            self.last_attack_t = self.clock.now()
+            log.info("Tamer afastado do Digimon (%s por %.1fs) para enxergar a bolinha verde",
+                     key, float(sep.get("hold_s", 0.6)))
+            return True
+        # marca do buff no chão (anel laranja do VA, F6): só é apagada logo depois do F6; fora dessa janela
+        # o anel laranja em volta do Digimon é o aviso do sopro de fogo do chefe
+        marks_s = {str(k).upper(): float(v) for k, v in (m.get("buff_marks") or {"F6": 3.0}).items()}
+        lp = getattr(self.inp, "last_press", {})
+        self.mech.marks_active = any(now - lp.get(k, -1e9) < w for k, w in marks_s.items())
+        if self.free_roam and now - getattr(self, "mech_scale_t", -1e9) >= 1.0:
+            self.mech_scale_t = now
+            old_sc = self.mech.scale
+            sc = self.mech.estimate_scale(frame)
+            if abs(sc - old_sc) > 0.08:
+                log.info("câmera livre: escala da tela %.2f (chefe medido; 1.00 = câmera normal)", sc)
+        view = self.mech.view(frame, want_green=self.mech_phase)
+        burst = m.get("burst") or {}
+        if burst.get("enabled", True) and ts.valid and ts.hp_fraction * 100 <= float(burst.get("below_pct", 30.0)):
+            if not self.mech_burst:
+                self.mech_burst = True
+                log.info("chefe com %.0f%% — modo rápido: só desvia de %s e não para de bater",
+                         ts.hp_fraction * 100, ", ".join(burst.get("dodge_only") or ["Runas azuis"]))
+                for k in burst.get("keys") or []:
+                    self._press_any(str(k))
+            keep = set(burst.get("dodge_only") or ["Runas azuis"])
+            view.dangers = [z for z in view.dangers if z.kind in keep]
+        self.mech_last_view, self.mech_last_view_t = view, now
+        if view.marker is None:
+            self.mech_no_marker += 1
+            if self.mech_no_marker in (20, 200):
+                log.warning("mecânicas: a bolinha verde do Digimon não está sendo encontrada "
+                            "(confira a cor na aba Dungeon → Mecânicas do chefe)")
+            return False
+        self.mech_no_marker = 0
+        if view.dangers:
+            # o efeito da habilidade do próprio Digimon (ex.: flor laranja) parece um círculo: espera a animação
+            # acabar antes de desviar
+            if now - self.last_skill_t < float(m.get("after_skill_s", 0.0)):
+                return False
+            # o ataque normal do chefe pisca por um instante; o círculo de verdade fica no chão: confirma
+            if self.mech_seen == 0 and now > self.mech_hold_until:
+                self.mech_first_t = now          # começo deste ataque
+            self.mech_seen += 1
+            need = min(int((z.profile or {}).get("confirm", m.get("confirm_checks", 2))) for z in view.dangers)
+            if self.mech_seen < need:
+                # ainda confirmando: já não manda atacar (o 1 apertado agora faria o Digimon voltar para o
+                # chefe logo depois do clique de desvio)
+                self.mech_hold_until = max(self.mech_hold_until, now + 0.35)
+                return False
+            self.mech_seen = 0
+            self._dodge(view, m, frame)
+            return True
+        self.mech_seen = 0
+        if self.mech_hold_profiles and self.mech_hold_until - 0.3 <= now < self.mech_hold_cap:
+            # o ataque continua na arena (ex.: runas em volta do chefe): bater agora leva o Digimon de volta
+            # para dentro dele — espera sumir
+            still = [hz["name"] for hz in self.mech_hold_profiles
+                     if self.mech.global_pct(frame, hz) >= min(float(hz["global_pct"]),
+                                                               float(hz.get("early_global_pct") or hz["global_pct"]))]
+            if still:
+                if self.mech_hold_until < now + 0.1:
+                    log.info("%s ainda na arena — esperando sumir para voltar a bater", ", ".join(still))
+                self.mech_hold_until = now + 0.4
+            else:
+                self.mech_hold_profiles = []
+        if self.mech_phase:
+            return self._green_phase(view, gp, now)
+        return False
+
+    def _save_dodge_frame(self, frame: np.ndarray, view) -> None:
+        """Guarda o quadro de cada desvio (com a marcação) para conferir/ajustar depois."""
+        lc = self.cfg.logging
+        if not lc.get("save_dodge_frames", True) or self.stats["mech_dodges"] >= int(lc.get("max_dodge_frames", 60)):
+            return
+        try:
+            from .mechanics import draw_mech
+            out = session_dir("desvios", lc.dir)
+            img = draw_mech(frame, view)
+            name = f"desvio_{self.stats['mech_dodges'] + 1:03d}_{'_'.join(z.kind.split()[0] for z in view.dangers)}.jpg"
+            cv2.imwrite(str(out / name), img, [cv2.IMWRITE_JPEG_QUALITY, int(lc.get("debug_jpeg_quality", 80))])
+        except Exception as exc:          # nunca atrapalha o farm
+            log.debug("não salvei o quadro do desvio: %s", exc)
+
+    def _move_click_mode(self, m) -> str:
+        mode = str(m.get("click_mode", "auto"))
+        if mode != "auto":
+            return mode
+        good = getattr(self, "dg_good_mode", None)
+        if good:
+            return good
+        return "cursor" if self.inp.game_has_focus() else "mensagem"
+
+    def _escape_point(self, frame_shape, marker, vec, dist: float) -> tuple[int, int]:
+        H, W = frame_shape[:2]
+        n = math.hypot(*vec) or 1.0
+        x = marker[0] + vec[0] / n * dist
+        y = marker[1] + vec[1] / n * dist * float((self.cfg.dungeon.get("mechanics") or {}).get("escape_aspect", 0.75))
+        x1, y1, x2, y2 = self.mech._play_roi(frame_shape)
+        return int(min(max(x, x1 + 5), x2 - 5)), int(min(max(y, y1 + 5), y2 - 5))
+
+    def _escape_target(self, frame, view, vec, dist: float, clicks: int, m) -> tuple[int, int]:
+        """Ponto do clique: logo depois da borda do ataque. Mede a borda na direção de fuga e em mais 8
+        direções e fica com a mais curta que cabe na tela (sem cair no HUD/chat/barra de atalhos);
+        a direção de fuga (para longe da cor) tem preferência se não for bem mais longe."""
+        H, W = frame.shape[:2]
+        margin = float(m.get("edge_margin", 0.05)) * W
+        dmin = float(m.get("min_escape_frac", 0.08)) * W
+        grow = float(m.get("escape_scale", 1.0)) * (1.0 + 0.4 * clicks)
+        x1, y1, x2, y2 = self.mech._play_roi(frame.shape)
+        mk = view.marker
+
+        def need(v):
+            n = math.hypot(*v) or 1.0
+            u = (v[0] / n, v[1] / n)
+            edges = [self.mech.edge_along(frame, mk, u, z.profile) for z in view.dangers if z.profile]
+            edges = [e for e in edges if e is not None]
+            d = max(max(edges) + margin if edges else dist, dmin) * grow
+            return d, u
+
+        # só direções que se afastam do ataque (a borda "curta" para o lado do chefe é a juba na frente da
+        # cor — andar para lá é ir para cima do chefe). Ataque em volta por igual: nunca para cima (chefe).
+        nv = math.hypot(*vec) or 1.0
+        ev = (vec[0] / nv, vec[1] / nv)
+        centered = all(math.hypot(mk[0] - z.center[0], mk[1] - z.center[1]) < 0.15 * max(z.axes[0], 1.0)
+                       for z in view.dangers)
+        cands = []
+        for i, v in enumerate([vec] + [(math.cos(math.radians(a)), math.sin(math.radians(a)))
+                                       for a in range(0, 360, 45)]):
+            if i > 0 and (v[1] < -0.4 if centered else v[0] * ev[0] + v[1] * ev[1] < 0.3):
+                continue
+            d, u = need(v)
+            x, y = mk[0] + u[0] * d, mk[1] + u[1] * d
+            ok = x1 + 5 <= x <= x2 - 5 and y1 + 5 <= y <= y2 - 5
+            cands.append((d, i == 0, ok, int(x), int(y)))
+        fits = [c for c in cands if c[2]]
+        if fits:
+            best = min(fits, key=lambda c: c[0])
+            first = cands[0]
+            if first[2] and first[0] <= 1.25 * best[0]:
+                best = first
+            return best[3], best[4]
+        d, u = need(vec)
+        x, y = mk[0] + u[0] * d, mk[1] + u[1] * d
+        return int(min(max(x, x1 + 5), x2 - 5)), int(min(max(y, y1 + 5), y2 - 5))
+
+    def _dodge(self, view, m, frame: np.ndarray | None = None) -> None:
+        """Sai do ataque e fica uns segundos sem bater (apertar 1 faria o Digimon voltar para o chefe).
+        Mouse (padrão): clica no chão logo depois da borda do ataque — anda o mínimo. Teclado: W A S D."""
+        t0 = self.clock.now()
+        if frame is not None:
+            self._save_dodge_frame(frame, view)
+        fb = {"down": (0, 1), "up": (0, -1), "left": (-1, 0), "right": (1, 0)}.get(
+            str(m.get("escape_default", "down")), (0, 1))
+        kinds = sorted({z.kind for z in view.dangers})
+        cleared = False
+        how = str(m.get("move_with", "mouse"))
+        if self.cfg.logging.get("blackbox", {}).get("on_dodge", True):
+            self.blackbox.trigger("desvio", ", ".join(kinds))
+        if how == "mouse":
+            dist = max(z.escape for z in view.dangers) * float(m.get("escape_scale", 1.0))
+            mode = self._move_click_mode(m)
+            clicks = 0
+            next_click = t0
+            while self.clock.now() - t0 < float(m.get("max_dodge_s", 3.0)):
+                now = self.clock.now()
+                if now >= next_click:
+                    vec = escape_vector(view.marker, view.dangers, fb)
+                    pt = None
+                    tg = [z.target for z in view.dangers if z.target]
+                    if tg and clicks == 0:
+                        pt = tg[0]                       # ataque em volta do chefe: ponto fora do anel
+                    elif m.get("safe_spot", True) and clicks == 0:
+                        pt = self.mech.safe_point(self.last_frame, view.marker, view.dangers, m)
+                    x, y = pt if pt else self._escape_target(self.last_frame, view, vec, dist, clicks, m)
+                    try:
+                        self.inp.click(x, y, mode)
+                    except InputError as exc:
+                        log.warning("desvio: clique não enviado (%s) — usando o teclado", exc)
+                        how = "teclado"
+                        break
+                    clicks += 1
+                    next_click = now + float(m.get("click_retry_s", 1.0))
+                    # repete o mesmo clique logo depois: cancela um ataque/habilidade que já estava na fila
+                    rep = float(m.get("click_repeat_s", 0.3))
+                    if rep > 0:
+                        self.wait(rep)
+                        try:
+                            self.inp.click(x, y, mode)
+                        except InputError:
+                            pass
+                self.wait(float(m.get("dodge_step_s", 0.12)))
+                v = self.mech.view(self.grab())
+                if v.marker is None:
+                    continue
+                if v.dangers:
+                    view = v
+                elif self.clock.now() - t0 >= float(m.get("click_min_s", 0.4)):
+                    cleared = True
+                    break
+        if how != "mouse":
+            step = float(m.get("dodge_step_s", 0.12))
+            min_s = float(m.get("dodge_min_s", 0.8))
+            held: set[str] = set()
+            try:
+                while self.clock.now() - t0 < float(m.get("max_dodge_s", 3.0)):
+                    held = self._hold(self._mech_keys(escape_vector(view.marker, view.dangers, fb)), held)
+                    self.wait(step)
+                    v = self.mech.view(self.grab())
+                    if v.marker is None:
+                        continue
+                    if v.dangers:
+                        view = v
+                    elif self.clock.now() - t0 >= min_s:
+                        cleared = True
+                        self.wait(float(m.get("dodge_extra_s", 0.3)))
+                        break
+            finally:
+                for k in held:
+                    self.inp.key_up(k)
+        now = self.clock.now()
+        # runas: o 1º sinal aparece ~2 s antes da execução — se voltar a bater antes disso, o Digimon corre
+        # de volta para o chefe e pode passar por dentro de uma runa bem na hora da explosão
+        hold = max([float(m.get("hold_after_s", 1.5))] +
+                   [float((z.profile or {}).get("hold_s", 0)) - dur_since_first
+                    for z in view.dangers for dur_since_first in [now - self.mech_first_t]])
+        self.mech_hold_until = max(self.mech_hold_until, now + hold)
+        self.mech_hold_cap = now + float(m.get("hold_max_s", 6.0))
+        self.mech_hold_profiles = [z.profile for z in view.dangers if z.profile and z.profile.get("global_pct")]
+        self.mech.last_marker = None
+        dur = now - t0
+        self.stats["mech_dodges"] += 1
+        self.stats["mech_dodge_s"] += dur
+        self.blackbox.note("desvio", perigos=kinds, duracao=round(dur, 2), saiu=cleared,
+                           sem_bater_s=round(self.mech_hold_until - now, 2))
+        log.info("desviou de %s (%s) em %.1fs%s; sem bater por %.1fs", ", ".join(kinds),
+                 "mouse" if how == "mouse" else "teclado", dur,
+                 "" if cleared else " (não confirmou a saída)", self.mech_hold_until - now)
+
+    def _fr_cfg(self) -> dict:
+        return dict((self.cfg.dungeon.get("mechanics") or {}).get("free_roam") or {})
+
+    def _free_roam_toggle(self, on: bool, why: str) -> bool:
+        """Aperta o atalho da câmera livre e confere o aviso "Free Roam Camera" no meio da tela."""
+        fr = self._fr_cfg()
+        key = str(fr.get("toggle_key", "["))
+        self.inp.release_all()
+        if not self._press_any(key):
+            return False
+        seen = False
+        t0 = self.clock.now()
+        while self.clock.now() - t0 < float(fr.get("banner_wait_s", 1.2)):
+            self.wait(0.15)
+            if self.mech.free_roam_banner(self.grab()):
+                seen = True
+                break
+        if not on:
+            self.mech.reset_scale()
+        self.free_roam = on
+        self.free_roam_toggles = getattr(self, "free_roam_toggles", 0) + 1
+        self.mech.free_roam = on
+        self.mech.last_marker = None
+        self.mech.misses = 0
+        log.info("câmera livre %s (%s)%s", "ligada" if on else "desligada", why,
+                 "" if seen else " — aviso do jogo não visto, confira o atalho " + key)
+        return seen
+
+    def _free_roam_setup(self, frame) -> None:
+        """Câmera livre em cima do chefe: liga (fica onde o Tamer está, do lado do chefe), sobe e inclina
+        para olhar de cima para baixo. A câmera fica parada a luta toda — o Vikaralamon não sai do meio."""
+        fr = self._fr_cfg()
+        self.dg_cam_done = True
+        if not self.free_roam:
+            self._free_roam_toggle(True, "luta com o chefe")
+        up = str(fr.get("up_key", "]"))
+        hold = float(fr.get("up_hold_s", 1.5))
+        if hold > 0:
+            try:
+                self.inp.key_down(up)
+                self.wait(hold)
+            except InputError as exc:
+                log.warning("câmera livre: não consegui subir (%s)", exc)
+            finally:
+                self.inp.key_up(up)
+        tilt = str(fr.get("tilt", "arrastar"))
+        if tilt == "arrastar":
+            h, w = frame.shape[:2]
+            px = int(float(fr.get("tilt_drag_frac", 0.3)) * h)
+            mode = "cursor" if self.inp.game_has_focus() else "mensagem"
+            try:
+                self.inp.right_drag(int(w * 0.5), int(h * 0.35), 0, px, mode)
+            except (InputError, AttributeError) as exc:
+                log.warning("câmera livre: não consegui inclinar arrastando o mouse (%s) — "
+                            "use 'tilt': 'teclas' ou incline manualmente", exc)
+        elif tilt == "teclas":
+            k = str(fr.get("tilt_key", "NUM8"))
+            try:
+                self.inp.key_down(k)
+                self.wait(float(fr.get("tilt_hold_s", 1.0)))
+            except InputError as exc:
+                log.warning("câmera livre: não consegui inclinar com %s (%s)", k, exc)
+            finally:
+                self.inp.key_up(k)
+        self.wait(float(fr.get("settle_s", 0.4)))
+        log.info("câmera livre posicionada em cima do chefe (subiu %.1fs, inclinação: %s)", hold, tilt)
+        self._attack_press(allow_basic=True)
+        self.last_attack_t = self.clock.now()
+
+    def _camera_zoom_out(self, frame, why: str) -> None:
+        """Afasta a câmera com a rodinha do mouse (câmera longe = mais arena na tela: círculos verdes e ataques)."""
+        cam = (self.cfg.dungeon.get("mechanics") or {}).get("camera") or {}
+        n = int(cam.get("zoom_out", 0) or 0)
+        if n <= 0 or self._fr_cfg().get("enabled"):
+            return
+        h, w = frame.shape[:2]
+        x, y = int(w * 0.5), int(h * 0.45)
+        try:
+            self.inp.wheel(x, y, -n, self._move_click_mode(self.cfg.dungeon.get("mechanics") or {}))
+            log.info("câmera: afastando (%d giros da rodinha) — %s", n, why)
+        except (InputError, AttributeError) as exc:
+            log.warning("câmera: não consegui girar a rodinha (%s) — afaste a câmera manualmente", exc)
+
+    def _green_phase(self, view, gp, now: float) -> bool:
+        inside_lim = float(gp.get("inside", 1.0))
+        need = int(gp.get("circles", 3))
+        greens = view.greens
+        # dentro = o chão em volta da bolinha é verde (o contorno do círculo é recortado pelo Digimon)
+        cover_in = float(gp.get("cover_in", 0.5))
+        inside = [z for z in greens if z.inside < inside_lim] if view.green_cover >= cover_in else []
+        if self.mech_in_green and not inside:
+            # o círculo em que estava sumiu (ou saiu dele)
+            gone = view.green_cover < float(gp.get("cover_gone", 0.15))
+            if gone or now - self.mech_in_green_t > float(gp.get("max_wait_s", 8.0)):
+                self.mech_in_green = False
+                self.mech_greens_done += 1
+                self.stats["mech_greens"] += 1
+                log.info("círculo verde %d/%d concluído", self.mech_greens_done, need)
+        if self.mech_greens_done >= need or now - self.mech_phase_t > float(gp.get("timeout_s", 45.0)):
+            self.mech_phase, self.mech_phase_done = False, True
+            log.info("fase dos círculos verdes encerrada (%d/%d) — voltando a bater no chefe",
+                     self.mech_greens_done, need)
+            return False
+        if greens:
+            self.mech_green_last = now
+        if inside:
+            if not self.mech_in_green:
+                self.mech_in_green, self.mech_in_green_t = True, now
+                self.mech_strong_used = False
+                log.info("dentro do círculo verde — esperando ele sumir")
+            sk = str(gp.get("strong_key") or "")
+            if sk and not self.mech_strong_used:
+                self.mech_strong_used = self._press_any(sk)
+            if now - self.mech_in_green_t <= float(gp.get("max_wait_s", 8.0)):
+                return True
+            return False
+        if self.mech_in_green:
+            return True
+        if not greens:
+            if not getattr(self, "mech_green_warned", False) and now - self.mech_phase_t > 3.0 \
+                    and now - self.mech_green_last > 3.0:
+                self.mech_green_warned = True
+                log.warning("fase verde: nenhum círculo verde na tela há %.0fs — a câmera pode estar perto/baixa "
+                            "demais (afaste a câmera e deixe-a mais de cima)", now - self.mech_phase_t)
+            return False              # ainda não apareceram (ou acabaram): continua batendo
+        tgt = min(greens, key=lambda z: (z.center[0] - view.marker[0]) ** 2 + (z.center[1] - view.marker[1]) ** 2)
+        vec = (tgt.center[0] - view.marker[0], tgt.center[1] - view.marker[1])
+        m = self.cfg.dungeon.get("mechanics") or {}
+        if str(m.get("move_with", "mouse")) == "mouse":
+            # clica no meio do círculo (o Digimon vai sozinho); repete a cada step até estar dentro
+            if now - getattr(self, "mech_green_click_t", -1e9) >= float(gp.get("click_every_s", 0.6)):
+                self.mech_green_click_t = now
+                # ponto um pouco para dentro da borda mais próxima: entra andando o mínimo
+                d = math.hypot(*vec) or 1.0
+                r_in = min(tgt.axes) * float(gp.get("enter_depth", 0.55))
+                k = max(0.0, (d - r_in) / d)
+                x, y = int(view.marker[0] + vec[0] * k), int(view.marker[1] + vec[1] * k)
+                try:
+                    self.inp.click(x, y, self._move_click_mode(m))
+                    log.info("fase verde: indo para o círculo verde em (%d, %d)", x, y)
+                    return True
+                except InputError as exc:
+                    log.warning("fase verde: clique não enviado (%s) — usando o teclado", exc)
+            else:
+                return True
+        held: set[str] = set()
+        try:
+            held = self._hold(self._mech_keys(vec), held)
+            self.wait(float(gp.get("step_s", 0.2)))
+        finally:
+            for k in held:
+                self.inp.key_up(k)
+        return True
 
     def _st_dungeon_reenter(self) -> None:
         dg = self.cfg.dungeon
@@ -1377,6 +2026,10 @@ class FarmBot:
             self.dg_walk_steps = 0
             self.dg_tabbed = False
             self.dg_last_kill_t = -1e9
+            self.dg_prep_pending = True
+            self.dg_engaged = False
+            self.dg_cam_done = False
+            self._mech_reset_run()
             self.dg_run_start_t = self.clock.now()
             self.dg_idle_since = self.clock.now()
             self.target_validated = False

@@ -95,8 +95,25 @@ class InputBackend(ABC):
         mode='cursor'  : move o cursor real, clica e devolve o cursor (só com o jogo em primeiro plano)."""
         raise InputError(f"{type(self).__name__} não envia cliques")
 
+    def wheel(self, x: int, y: int, notches: int, mode: str = "mensagem") -> bool:
+        """Rodinha do mouse sobre (x, y) da área cliente; notches < 0 afasta a câmera."""
+        raise InputError(f"{type(self).__name__} não envia a rodinha do mouse")
+
+    def right_drag(self, x: int, y: int, dx: int, dy: int, mode: str = "cursor") -> bool:
+        """Arrasta com o botão direito a partir de (x, y) da área cliente (gira a câmera)."""
+        raise InputError(f"{type(self).__name__} não arrasta o mouse")
+
     def game_has_focus(self) -> bool:
         return True
+
+    def combo_modes(self) -> list[str]:
+        """Jeitos de enviar um atalho com modificador (ALT+8…), do preferido ao último recurso."""
+        return ["mensagem"]
+
+    def tap_combo(self, combo: str, mode: str, sleep_fn, duration: float = 0.05) -> None:
+        """Atalho com modificador por um jeito específico: 'mensagem' (padrão do backend),
+        'estado' (mensagem + estado do teclado do jogo com Alt apertado) ou 'sistema' (teclado real)."""
+        self.tap(combo, sleep_fn, duration)
 
     def _account(self, ok: bool, key: str, down: bool) -> None:
         if ok:
@@ -138,6 +155,30 @@ class PostMessageInput(InputBackend):
         hwnd = self._hwnd_getter()
         return bool(hwnd) and win32.foreground_window() == hwnd
 
+    def combo_modes(self) -> list[str]:
+        modes = ["estado", "mensagem"]
+        if self.game_has_focus():
+            modes.append("sistema")
+        return modes
+
+    def tap_combo(self, combo: str, mode: str, sleep_fn, duration: float = 0.05) -> None:
+        mods, key = win32.parse_combo(combo)
+        if not mods or mode == "mensagem":
+            return self.tap(combo, sleep_fn, duration)
+        hwnd = self._hwnd_getter()
+        if not hwnd:
+            raise InputError("janela do jogo não disponível")
+        with self._lock:
+            if mode == "sistema":
+                if win32.foreground_window() != hwnd:
+                    raise InputError("teclado do sistema só com o jogo em primeiro plano")
+                ok = win32.send_combo(mods, key, duration)
+            else:
+                if self.fake_activation:
+                    win32.fake_activate(hwnd, self.sync)
+                ok = win32.post_combo_with_state(hwnd, mods, key, duration)
+            self._account(ok, win32.normalize_combo(combo), True)
+
     def click(self, x: int, y: int, mode: str = "mensagem") -> bool:
         hwnd = self._hwnd_getter()
         if not hwnd:
@@ -149,6 +190,30 @@ class PostMessageInput(InputBackend):
         if self.fake_activation:
             win32.fake_activate(hwnd, self.sync)
         return win32.post_click(hwnd, x, y, sync=self.sync)
+
+    def wheel(self, x: int, y: int, notches: int, mode: str = "mensagem") -> bool:
+        hwnd = self._hwnd_getter()
+        if not hwnd:
+            raise InputError("janela do jogo não disponível para a rodinha do mouse")
+        if mode == "cursor":
+            if win32.foreground_window() != hwnd:
+                raise InputError("rodinha com o cursor só com o jogo em primeiro plano")
+            return win32.send_wheel(hwnd, x, y, notches)
+        if self.fake_activation:
+            win32.fake_activate(hwnd, self.sync)
+        return win32.post_wheel(hwnd, x, y, notches, sync=self.sync)
+
+    def right_drag(self, x: int, y: int, dx: int, dy: int, mode: str = "cursor") -> bool:
+        hwnd = self._hwnd_getter()
+        if not hwnd:
+            raise InputError("janela do jogo não disponível para arrastar")
+        if mode == "cursor":
+            if win32.foreground_window() != hwnd:
+                raise InputError("arrastar com o cursor só com o jogo em primeiro plano")
+            return win32.send_right_drag(hwnd, x, y, dx, dy)
+        if self.fake_activation:
+            win32.fake_activate(hwnd, self.sync)
+        return win32.post_right_drag(hwnd, x, y, dx, dy, sync=self.sync)
 
 
 BACKENDS = {
@@ -196,6 +261,16 @@ class SendInputBackend(InputBackend):
             raise InputError("jogo não está em primeiro plano; clique não enviado (backend sendinput)")
         return win32.send_click(self._hwnd_getter(), x, y)
 
+    def wheel(self, x: int, y: int, notches: int, mode: str = "cursor") -> bool:
+        if not self.game_has_focus():
+            raise InputError("jogo não está em primeiro plano; rodinha não enviada (backend sendinput)")
+        return win32.send_wheel(self._hwnd_getter(), x, y, notches)
+
+    def right_drag(self, x: int, y: int, dx: int, dy: int, mode: str = "cursor") -> bool:
+        if not self.game_has_focus():
+            raise InputError("jogo não está em primeiro plano; arrasto não enviado (backend sendinput)")
+        return win32.send_right_drag(self._hwnd_getter(), x, y, dx, dy)
+
 
 class RecordingInput(InputBackend):
     """Backend de teste: registra eventos e repassa a um alvo opcional (simulador)."""
@@ -217,13 +292,35 @@ class RecordingInput(InputBackend):
         return True
 
     focused = True
+    combo_modes_list = ["estado", "mensagem", "sistema"]
 
     def game_has_focus(self) -> bool:
         return self.focused
+
+    def combo_modes(self) -> list[str]:
+        return [m for m in self.combo_modes_list if m != "sistema" or self.focused]
+
+    def tap_combo(self, combo: str, mode: str, sleep_fn, duration: float = 0.05) -> None:
+        self.combo_log = getattr(self, "combo_log", []) + [(combo, mode)]
+        mods, key = win32.parse_combo(combo)
+        ok_modes = getattr(self, "combo_mode_ok", None)
+        if mods and ok_modes is not None and mode not in ok_modes:
+            return   # teste: este jeito de enviar não chega ao jogo (como o Alt por mensagem no DMO)
+        self.tap(combo, sleep_fn, duration)
 
     def click(self, x: int, y: int, mode: str = "mensagem") -> bool:
         self.clicks.append((int(x), int(y)))
         self.click_modes = getattr(self, "click_modes", []) + [mode]
         if self.click_sink is not None:
             self.click_sink(int(x), int(y), mode)
+        return True
+
+    def wheel(self, x: int, y: int, notches: int, mode: str = "mensagem") -> bool:
+        self.wheels = getattr(self, "wheels", []) + [(int(x), int(y), int(notches), mode)]
+        return True
+
+    def right_drag(self, x: int, y: int, dx: int, dy: int, mode: str = "cursor") -> bool:
+        self.drags = getattr(self, "drags", []) + [(int(x), int(y), int(dx), int(dy), mode)]
+        if getattr(self, "drag_sink", None) is not None:
+            self.drag_sink(int(x), int(y), int(dx), int(dy), mode)
         return True

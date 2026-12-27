@@ -25,15 +25,17 @@ class BuffsTab:
         app.check(top, 0, "Renovar buffs automaticamente (durante o farm e a dungeon)", sec, "enabled")
 
         lst = app.lf(parent, "Lista de buffs")
-        cols = ("ativo", "nome", "atalho", "intervalo")
-        self.tv = ttk.Treeview(lst, columns=cols, show="headings", height=4, selectmode="browse")
-        for c, w, lab in zip(cols, (60, 260, 120, 140), ("Ativo", "Nome", "Atalho", "Renovar a cada")):
+        cols = ("ativo", "nome", "atalho", "intervalo", "tipo")
+        self.tv = ttk.Treeview(lst, columns=cols, show="headings", height=5, selectmode="browse")
+        for c, w, lab in zip(cols, (60, 220, 100, 120, 170), ("Ativo", "Nome", "Atalho", "Renovar a cada", "Tipo")):
             self.tv.heading(c, text=lab)
             self.tv.column(c, width=w, anchor="w")
         self.tv.grid(row=0, column=0, columnspan=4, sticky="we", padx=8, pady=4)
         self.tv.bind("<<TreeviewSelect>>", lambda e: self.binder.reload())
         ttk.Button(lst, text="Novo buff", command=self.add).grid(row=1, column=0, padx=8, pady=2, sticky="w")
         ttk.Button(lst, text="Excluir buff", command=self.delete).grid(row=1, column=1, padx=2, pady=2, sticky="w")
+        ttk.Button(lst, text="Testar o buff selecionado (em 3 s)", command=self.test_buff).grid(
+            row=1, column=2, padx=6, pady=2, sticky="w")
 
         form = app.lf(parent, "Buff selecionado")
         self.binder = Binder()
@@ -47,6 +49,12 @@ class BuffsTab:
         combo(form, self.binder.var(self.selected, "key", str, "ALT+8"), win32.GAME_SHORTCUTS, 2, readonly=False)
         row_label(form, "Renovar a cada (min):", 3)
         spin(form, self.binder.var(self.selected, "interval_min", float, 90.0), 1, 1440, 5, 3)
+        row_label(form, "Tipo:", 4)
+        combo(form, self.binder.var(self.selected, "tipo", str, "aviso"), ["aviso", "simples"], 4)
+        ttk.Label(form, text="aviso = item de buff que, ainda ativo, mostra 'Same Buff is already effected' (o macro "
+                             "confirma com Enter e confere). simples = só aperta a tecla (habilidade do Tamer ou "
+                             "buff sem esse aviso) — não trava o farm.", style="Muted.TLabel", wraplength=520,
+                  justify="left").grid(row=5, column=0, columnspan=2, sticky="w", padx=8, pady=4)
 
         av = app.lf(parent, "Aviso 'Same Buff is already effected'")
         b = ttk.Frame(av)
@@ -84,7 +92,8 @@ class BuffsTab:
     @staticmethod
     def row(b):
         return ("✔" if b.get("enabled") else "—", b.get("name", ""), b.get("key", ""),
-                f"{float(b.get('interval_min', 0)):g} min")
+                f"{float(b.get('interval_min', 0)):g} min",
+                "com aviso (confere)" if b.get("tipo", "aviso") == "aviso" else "simples (só aperta)")
 
     def refresh(self, select=None):
         keep = select if select is not None else (int(self.tv.selection()[0]) if self.tv.selection() else None)
@@ -104,7 +113,9 @@ class BuffsTab:
 
     def add(self):
         lst = self.items()
-        lst.append({"name": f"Buff {len(lst) + 1}", "enabled": False, "key": "ALT+8", "interval_min": 90.0})
+        lst.append({"name": f"Buff {len(lst) + 1}", "enabled": False, "key": "ALT+8", "interval_min": 90.0,
+                    "tipo": "aviso"})
+        self.app.log("Buff novo: use o tipo 'simples' para habilidades do Tamer (sem o aviso 'Same Buff').")
         self.refresh(select=len(lst) - 1)
         self.app.mark_dirty()
 
@@ -162,6 +173,25 @@ class BuffsTab:
             self.status.configure(text=f"Aviso encontrado — {m.detail}", style="Ok.TLabel")
         else:
             self.status.configure(text=f"Aviso não está na tela — {m.detail}", style="Bad.TLabel")
+
+    def test_buff(self):
+        import threading
+        b = self.selected()
+        if b is None:
+            self.app.log("Selecione um buff na lista para testar.")
+            return
+        self.app.log(f"Teste do buff '{b.get('name')}' em 3 s — deixe o jogo como vai ficar durante o farm "
+                     f"(em primeiro plano ou não).")
+
+        def run():
+            def work():
+                try:
+                    msg = self.app.link.test_buff(self.app.cfg, dict(b))
+                except Exception as exc:
+                    msg = f"Teste de buff falhou: {exc}"
+                self.app.log(msg)
+            threading.Thread(target=work, daemon=True).start()
+        self.app.root.after(3000, run)
 
     def update_run(self, bot):
         if bot is None or not bot.buffs.cfg.get("enabled"):

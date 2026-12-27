@@ -87,6 +87,14 @@ class TargetValidator:
                                    f"sem painel de alvo (cor da barra no cenário; placa do nome {plate:.0f}%)")
         if not r.ok:
             if r.pixel_pct < c.get("min_pixels_pct", 5.0):
+                # pouca cor de HP, mas a placa do nome está lá: alvo vivo com HP baixo (fim da luta com o
+                # chefe). Sem isso o macro achava que o chefe tinha morrido com 4% e parava de bater.
+                low = float((c.get("name_plate") or {}).get("low_hp_min_pixels_pct", 0.4))
+                if r.pixel_pct >= low:
+                    plate = self.plate_pct(frame)
+                    if plate is not None and plate >= float(c.get("name_plate", {}).get("min_pct", 40.0)):
+                        return TargetState(True, True, r.pixel_pct / 100.0, 0.6,
+                                           f"alvo com pouco HP ({r.pixel_pct:.1f}% da cor; placa do nome {plate:.0f}%)")
                 return TargetState(False, False, 0.0, 1.0 - r.pixel_pct / 100.0,
                                    f"sem painel de alvo / alvo sem HP ({r.pixel_pct:.1f}% da cor)")
             return TargetState(True, False, r.pct / 100.0, r.confidence, f"painel ambíguo: {r.detail}")

@@ -361,11 +361,7 @@ DEFAULTS: dict = {
     "recovery": {"max_capture_failures": 5, "error_retry_s": 2.0, "max_error_recoveries": 3},
     "logging": {"level": "INFO", "dir": "logs", "save_debug_frames": False, "debug_frame_every_s": 5.0,
                 "max_debug_frames": 300, "debug_jpeg_quality": 80,
-                "save_dodge_frames": True, "max_dodge_frames": 60,
-                # caixa-preta (dungeon): 10 s antes + 3 s depois de cada desvio / queda forte de HP / morte
-                "blackbox": {"enabled": True, "only_dungeon": True, "fps": 6.0, "before_s": 10.0, "after_s": 3.0,
-                             "scale": 0.6, "quality": 75, "max_events": 30, "on_dodge": True,
-                             "hp_drop_pct": 35.0, "death_hp_pct": 3.0}},
+                "save_dodge_frames": True, "max_dodge_frames": 60},
 }
 
 # Seções de arquivos antigos (v1, HSV) que podem ser aproveitadas sem risco

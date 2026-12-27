@@ -35,7 +35,7 @@ DEFAULT_HAZARDS = [
     {"name": "Anel de fogo laranja", "enabled": True, "mode": "cerca", "radius": 0.10, "radius_out": 0.18,
      "sector_pct": 3.0, "min_score": 55.0, "outer_radius": 0.28, "escape": 0.16, "fill": "ellipse",
      # o cilindro de fogo fica ~2–3 s em volta do chefe e só então explode: voltar a bater antes disso leva o
-     # Digimon de volta para dentro dele (caixa-preta 23/12 12:53:33 — saiu, voltou com 1 s e tomou 65%→34%)
+     # Digimon de volta para dentro dele (visto numa run: saiu, voltou com 1 s e tomou 65%→34%)
      "hold_s": 3.2,
      "ranges": [[8, 120, 150, 24, 255, 255]]},
     {"name": "Runas azuis", "enabled": True, "mode": "cobre", "radius": 0.10, "min_pct": 12.0, "escape": 0.14,

@@ -259,49 +259,6 @@ def test_runes_hold_attack_until_execution(cfg, tmp_path):
     assert any(k == atk and t > first + 3.3 for t, k in g.key_times)     # e volta a bater depois
 
 
-def test_blackbox_saves_frames_around_dodge(cfg, tmp_path):
-    """Caixa-preta: em volta de cada desvio salva os quadros, o que o macro viu e as teclas/cliques."""
-    import json, time
-    clock, g, inp, bot = mech_env(cfg, tmp_path, [{"t": 6.0, "dx": 0.0, "dy": 0.0, "r": 0.8, "color": SIM_BLUE,
-                                                  "dur": 2.0}])
-    out = tmp_path / "cx"
-    bot.blackbox.out_dir_fn = lambda: out
-    bot.run(max_time=12)
-    for _ in range(50):                      # gravação roda numa thread
-        if out.exists() and any(out.rglob("resumo.txt")):
-            break
-        time.sleep(0.1)
-    dirs = sorted(d for d in out.iterdir() if d.is_dir())
-    assert dirs and "desvio" in dirs[0].name
-    d = dirs[0]
-    frames = sorted(d.glob("*.jpg"))
-    assert len(frames) >= 30                 # ~6 quadros/s × (≥5 s antes + 3 s depois)
-    rows = [json.loads(l) for l in (d / "quadros.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert any(r.get("perigos") for r in rows) and all("estado" in r for r in rows)
-    ev = [json.loads(l) for l in (d / "eventos.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert any(e["tipo"] == "clique" for e in ev) and any(e["tipo"] == "desvio" for e in ev)
-    assert any(e["tipo"] == "tecla" for e in ev)
-
-
-def test_replay_tool_runs(cfg, tmp_path):
-    import json, time, importlib.util, sys
-    clock, g, inp, bot = mech_env(cfg, tmp_path, [{"t": 6.0, "dx": 0.0, "dy": 0.0, "r": 0.8, "color": SIM_BLUE,
-                                                  "dur": 2.0}])
-    out = tmp_path / "cx"
-    bot.blackbox.out_dir_fn = lambda: out
-    bot.run(max_time=12)
-    for _ in range(50):
-        if out.exists() and any(out.rglob("resumo.txt")):
-            break
-        time.sleep(0.1)
-    d = sorted(x for x in out.iterdir() if x.is_dir())[0]
-    spec = importlib.util.spec_from_file_location("rb", str(__import__("pathlib").Path(__file__).parents[1] / "tools" / "replay_blackbox.py"))
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    assert mod.main([str(d)]) == 0
-    assert (d / "replay" / "linha_do_tempo.txt").exists()
-
-
 def test_fire_hold_until_eruption(cfg, tmp_path):
     """Fogo: depois de sair, fica ~3 s sem bater (o cilindro de fogo explode depois)."""
     clock, g, inp, bot = mech_env(cfg, tmp_path, [{"t": 4.0, "dx": 0.0, "dy": 0.0, "r": 0.8, "color": SIM_ORANGE,

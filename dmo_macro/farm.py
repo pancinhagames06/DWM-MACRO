@@ -30,7 +30,6 @@ from .navigation import PatrolPlanner, PositionEstimator
 from .buffs import BuffManager
 from .logging_setup import session_dir
 from .mechanics import MechanicsDetector, escape_vector, keys_for
-from .blackbox import BlackBox, RecordingProxy
 from .vision.button import ButtonFinder
 from .vision.debug import annotate
 from .vision.hp import HPMonitor
@@ -41,6 +40,27 @@ from .vision.tracker import CandidateTracker
 
 log = get_logger("farm")
 
+
+
+class PressTracker:
+    """Envolve o backend de entrada e guarda quando cada tecla foi apertada pela última vez
+    (ex.: a marca que o buff VA deixa no chão só é ignorada logo depois de o macro apertar F6)."""
+
+    def __init__(self, inner, now_fn):
+        self._inner = inner
+        self._now = now_fn
+        self.last_press: dict[str, float] = {}
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def tap(self, key, *a, **k):
+        self.last_press[str(key).upper()] = self._now()
+        return self._inner.tap(key, *a, **k)
+
+    def tap_combo(self, combo, *a, **k):
+        self.last_press[str(combo).upper()] = self._now()
+        return self._inner.tap_combo(combo, *a, **k)
 
 class State(str, Enum):
     INITIALIZING = "INITIALIZING"
@@ -145,13 +165,7 @@ class FarmBot:
         self.cfg = cfg
         self.source = source
         self.clock = clock
-        # caixa-preta: últimos segundos de tela + decisões, salvos em volta de desvios/quedas de HP/morte
-        self.blackbox = BlackBox(cfg.logging.get("blackbox"), clock.now,
-                                 lambda: session_dir("caixa_preta", cfg.logging.dir))
-        bb_on = self.blackbox.enabled and (bool(cfg.dungeon.get("enabled")) or
-                                          not self.blackbox.cfg.get("only_dungeon", True))
-        self.blackbox.cfg["enabled"] = bb_on
-        inp = RecordingProxy(inp, self.blackbox, clock.now)     # também guarda quando cada tecla foi apertada
+        inp = PressTracker(inp, clock.now)     # guarda quando cada tecla foi apertada (marca do buff VA etc.)
         self.inp = inp
         self.control = control or ControlFlags()
         self.on_init = on_init
@@ -464,8 +478,6 @@ class FarmBot:
                 if detect:
                     self._check_captcha(frame)
                     self._use_items(frame)
-                if self.blackbox.enabled:
-                    self.blackbox.add(frame, self._bb_meta())
                 return frame
             except CaptureError as exc:
                 self.capture_failures += 1
@@ -640,23 +652,6 @@ class FarmBot:
             log.warning("retomada recusada: %s", info.message)
         self.clock.sleep(0.25)
 
-    def _bb_meta(self) -> dict:
-        """O que o macro 'pensa' agora (vai junto de cada quadro da caixa-preta)."""
-        now = self.clock.now()
-        r = self.items.last_readings.get("hp")
-        v = getattr(self, "mech_last_view", None)
-        meta = {"estado": self.state.name, "hp": round(r.pct, 1) if r is not None and r.ok else None,
-                "alvo_hp": round(self.last_target_hp * 100, 1),
-                "sem_bater_s": round(max(0.0, self.mech_hold_until - now), 2)}
-        if v is not None and now - getattr(self, "mech_last_view_t", -1e9) < 1.0:
-            meta["bolinha"] = list(v.marker) if v.marker else None
-            meta["bolinha_vista"] = bool(v.found)
-            meta["perigos"] = [{"tipo": z.kind, "pontos": round(z.score, 1),
-                                "centro": [int(z.center[0]), int(z.center[1])]} for z in v.dangers]
-            if v.greens:
-                meta["verdes"] = len(v.greens)
-        return meta
-
     def _use_items(self, frame: np.ndarray) -> None:
         if self.state in (State.PAUSED, State.ERROR, State.STOPPED, State.INITIALIZING,
                           State.DUNGEON_REENTER, State.DUNGEON_LOADING):
@@ -769,10 +764,6 @@ class FarmBot:
                 self.step()
         finally:
             self._captcha_quit = True
-            try:
-                self.blackbox.flush_now()
-            except Exception:
-                pass
             if self.free_roam:
                 # deixa a câmera normal: na próxima vez o macro começa sabendo que ela está desligada
                 try:
@@ -1711,8 +1702,6 @@ class FarmBot:
         kinds = sorted({z.kind for z in view.dangers})
         cleared = False
         how = str(m.get("move_with", "mouse"))
-        if self.cfg.logging.get("blackbox", {}).get("on_dodge", True):
-            self.blackbox.trigger("desvio", ", ".join(kinds))
         if how == "mouse":
             dist = max(z.escape for z in view.dangers) * float(m.get("escape_scale", 1.0))
             mode = self._move_click_mode(m)
@@ -1787,8 +1776,6 @@ class FarmBot:
         dur = now - t0
         self.stats["mech_dodges"] += 1
         self.stats["mech_dodge_s"] += dur
-        self.blackbox.note("desvio", perigos=kinds, duracao=round(dur, 2), saiu=cleared,
-                           sem_bater_s=round(self.mech_hold_until - now, 2))
         log.info("desviou de %s (%s) em %.1fs%s; sem bater por %.1fs", ", ".join(kinds),
                  "mouse" if how == "mouse" else "teclado", dur,
                  "" if cleared else " (não confirmou a saída)", self.mech_hold_until - now)

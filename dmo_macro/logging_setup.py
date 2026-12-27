@@ -5,7 +5,6 @@ Uma sessão = um "Iniciar → Parar" do macro. Cada sessão tem:
     logs/frames/AAAAMMDD_HHMMSS/          capturas anotadas (se ligadas)
     logs/captcha/AAAAMMDD_HHMMSS/         recortes do CAPTCHA (se ligados)
     logs/desvios/AAAAMMDD_HHMMSS/         quadro de cada desvio do chefe (máx. 60 por sessão)
-    logs/caixa_preta/AAAAMMDD_HHMMSS/     13 s de tela em volta de desvios/quedas de HP/morte (dungeon)
 
 Ao começar uma sessão nova, só a sessão anterior é mantida (ficam sempre a última e a
 penúltima); todo o resto — registros antigos, capturas soltas do formato antigo — é apagado.
@@ -27,7 +26,7 @@ DATEFMT = "%Y-%m-%d %H:%M:%S"
 KEEP_SESSIONS = 2
 SESSION_RE = re.compile(r"^(?P<prefix>[a-z]+)_(?P<id>\d{8}_\d{6})\.log(\.\d+)?$")
 STAMP_RE = re.compile(r"^(\d{8}_\d{6})")
-SESSION_DIRS = ("frames", "captcha", "desvios", "caixa_preta")
+SESSION_DIRS = ("frames", "captcha", "desvios")
 
 _state: dict = {"dir": None, "id": None, "file_handler": None, "buffer": None}
 
